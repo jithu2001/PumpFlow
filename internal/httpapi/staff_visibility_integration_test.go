@@ -155,7 +155,7 @@ func TestStaffCannotSeeMeterReadings(t *testing.T) {
 	if adminCurrent.Code != http.StatusOK || json.Unmarshal(adminCurrent.Body.Bytes(), &current) != nil || len(current.Nozzles) != 1 || current.Nozzles[0]["effective_opening_ml"] != float64(50000) {
 		t.Fatalf("admin current opening unavailable: %d %s", adminCurrent.Code, adminCurrent.Body.String())
 	}
-	for _, path := range []string{"/api/history", "/api/history.csv", "/api/nozzles/2/history", "/api/reports/readings.csv"} {
+	for _, path := range []string{"/api/history", "/api/history.csv", "/api/nozzles/2/history", "/api/reports/readings.csv", "/api/work-hours", "/api/work-hours.csv"} {
 		rec := call(staff, http.MethodGet, path, "", "")
 		if rec.Code != http.StatusForbidden {
 			t.Fatalf("staff access to %s: %d", path, rec.Code)
@@ -166,6 +166,53 @@ func TestStaffCannotSeeMeterReadings(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("admin access to %s: %d %s", path, rec.Code, rec.Body.String())
 		}
+	}
+	for _, path := range []string{"/api/work-hours?period=day", "/api/work-hours.csv?period=month"} {
+		rec := call(admin, http.MethodGet, path, "", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("admin work hours %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+	_, err = db.Exec(ctx, `INSERT INTO shifts(name,start_time,end_time) VALUES('Test shift','08:00','16:00');
+ INSERT INTO shift_assignments(user_id,shift_id,starts_at,ends_at) VALUES(1,1,'2024-01-02 08:00+05:30','2024-01-02 16:00+05:30');
+ INSERT INTO attendance_sessions(user_id,assignment_id,check_in_at,check_out_at) VALUES(1,1,'2024-01-02 08:00+05:30','2024-01-02 09:00+05:30');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		filter  string
+		seconds float64
+	}{{"1", 3600}, {"unassigned", 0}} {
+		rec := call(admin, http.MethodGet, "/api/work-hours?period=day&date=2024-01-02&shift_id="+tc.filter, "", "")
+		var data struct {
+			Shift string `json:"shift"`
+			Staff []struct {
+				Username string  `json:"username"`
+				Seconds  float64 `json:"total_seconds"`
+			} `json:"staff"`
+		}
+		if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &data) != nil || data.Shift != tc.filter {
+			t.Fatalf("filter %s: %d %s", tc.filter, rec.Code, rec.Body.String())
+		}
+		var found bool
+		for _, row := range data.Staff {
+			if row.Username == "worker" {
+				found = true
+				if row.Seconds != tc.seconds {
+					t.Fatalf("filter %s seconds: %v", tc.filter, row.Seconds)
+				}
+			}
+		}
+		if !found {
+			t.Fatal("worker missing from hours report")
+		}
+		export := call(admin, http.MethodGet, "/api/work-hours.csv?period=day&date=2024-01-02&shift_id="+tc.filter, "", "")
+		if export.Code != 200 || !strings.Contains(export.Body.String(), ","+tc.filter+",") {
+			t.Fatalf("filtered CSV: %d %s", export.Code, export.Body.String())
+		}
+	}
+	if rec := call(admin, http.MethodGet, "/api/work-hours?shift_id=-1", "", ""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid shift filter: %d", rec.Code)
 	}
 	legacy := call(staff, http.MethodGet, "/api/notifications", "", "")
 	if legacy.Code != http.StatusOK || strings.Contains(legacy.Body.String(), "111.222") || !strings.Contains(legacy.Body.String(), "N2") {

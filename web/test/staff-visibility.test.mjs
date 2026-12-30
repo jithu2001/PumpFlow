@@ -10,10 +10,12 @@ let NozzleRow
 let ReadingForm
 let OverviewStatsCards
 let navigationForRole
+let WorkHoursFilters
+let WorkHoursPage
 
 before(async () => {
   server = await createServer({ server: { middlewareMode: true }, appType: 'custom', logLevel: 'error' })
-  ;({ NozzleRow, ReadingForm, OverviewStatsCards, navigationForRole } = await server.ssrLoadModule('/src/main.tsx'))
+  ;({ NozzleRow, ReadingForm, OverviewStatsCards, navigationForRole, WorkHoursFilters, WorkHoursPage } = await server.ssrLoadModule('/src/main.tsx'))
 })
 
 after(async () => { if (server) await server.close() })
@@ -150,4 +152,38 @@ test('a failed confirmation keeps the review available and permits editing', asy
   assert.equal(edits, 1)
   assert.deepEqual(view.root.findAllByType('input').map(input => input.props.value), ['130.100', '240.000'])
   view.unmount()
+})
+
+test('work hours is admin only and shift scheduling is available', () => {
+  assert.equal(navigationForRole(false).some(([id]) => id === 'work-hours'), false)
+  assert.equal(navigationForRole(true).some(([id]) => id === 'work-hours'), true)
+  for (const admin of [true, false]) assert.equal(navigationForRole(admin).some(([id]) => id === 'shifts'), true)
+})
+test('work hours period buttons select day, week, and month', () => {
+  const calls=[]
+  const view=TestRenderer.create(React.createElement(WorkHoursFilters,{period:'week',onPeriod:value=>calls.push(value)}))
+  const buttons=view.root.findAllByType('button')
+  assert.deepEqual(buttons.map(b=>b.children.join('')),['Day','Week','Month'])
+  assert.deepEqual(buttons.map(b=>b.props['aria-pressed']),[false,true,false])
+  buttons[0].props.onClick(); buttons[2].props.onClick()
+  assert.deepEqual(calls,['day','month'])
+  view.unmount()
+})
+
+test('work hours shift filter applies to report and CSV export', async () => {
+  const previousFetch = globalThis.fetch
+  const paths = []
+  globalThis.fetch = async path => { paths.push(path); return { ok: true, json: async () => ({ start_date:'2026-12-01', end_date:'2026-12-31', as_of:'2026-12-30T00:00:00Z', staff:[] }) } }
+  let view
+  try {
+    await act(async () => { view=TestRenderer.create(React.createElement(WorkHoursPage,{shifts:[{id:7,name:'Morning',enabled:true}]})) })
+    assert.equal(paths.length,1)
+    const select=view.root.findByType('select')
+    assert.ok(select.findAllByType('option').some(option => option.props.value === 'unassigned'))
+    await act(async () => { select.props.onChange({target:{value:'7'}}) })
+    assert.equal(new URL(paths.at(-1),'http://localhost').searchParams.get('shift_id'),'7')
+    assert.equal(new URL(view.root.findByType('a').props.href,'http://localhost').searchParams.get('shift_id'),'7')
+    await act(async () => { select.props.onChange({target:{value:'unassigned'}}) })
+    assert.equal(new URL(paths.at(-1),'http://localhost').searchParams.get('shift_id'),'unassigned')
+  } finally { if(view)view.unmount();globalThis.fetch=previousFetch }
 })

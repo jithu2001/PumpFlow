@@ -305,7 +305,7 @@ func (s Service) CheckOut(ctx context.Context, user int64, key string, in CheckO
 			return Result{}, e
 		}
 	}
-	_, e = tx.Exec(ctx, "UPDATE attendance_sessions SET check_out_at=$2,requires_review=($2::timestamptz AT TIME ZONE 'Asia/Kolkata' > date_trunc('day',check_in_at AT TIME ZONE 'Asia/Kolkata')+interval '1 day') WHERE id=$1", res.AttendanceID, checkedOutAt)
+	_, e = tx.Exec(ctx, "UPDATE attendance_sessions SET check_out_at=$2, requires_review=((check_in_at AT TIME ZONE 'Asia/Kolkata')::date < ($2::timestamptz AT TIME ZONE 'Asia/Kolkata')::date) WHERE id=$1", res.AttendanceID, checkedOutAt)
 	if e != nil {
 		return Result{}, e
 	}
