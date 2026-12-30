@@ -48,7 +48,7 @@ func (a *API) analytics(w http.ResponseWriter, r *http.Request, u auth.User) {
 	}
 	month := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
 	a.jsonQuery(w, r, `WITH base AS (
- SELECT ns.effective_closing_ml-ns.effective_opening_ml AS sales_ml,
+ SELECT ns.effective_closing_ml-ns.effective_opening_ml-ns.test_ml AS sales_ml,
  (a.check_in_at AT TIME ZONE 'Asia/Kolkata')::date AS sale_date,
  ns.product_id,p.name AS product,ns.nozzle_id,n.identifier AS nozzle,a.user_id,u.name AS employee,sa.shift_id,COALESCE(s.name,'Unscheduled') AS shift
  FROM nozzle_sessions ns JOIN attendance_sessions a ON a.id=ns.attendance_id JOIN products p ON p.id=ns.product_id JOIN nozzles n ON n.id=ns.nozzle_id JOIN users u ON u.id=a.user_id LEFT JOIN shift_assignments sa ON sa.id=a.assignment_id LEFT JOIN shifts s ON s.id=sa.shift_id
@@ -72,5 +72,5 @@ func (a *API) overviewStats(w http.ResponseWriter, r *http.Request, u auth.User)
 	a.jsonQuery(w, r, `SELECT json_build_object('on_duty',(SELECT count(*) FROM attendance_sessions a JOIN users u ON u.id=a.user_id WHERE a.check_out_at IS NULL AND u.role='staff'),'unclosed',(SELECT count(*) FROM attendance_sessions WHERE check_out_at IS NULL),'late_today',(SELECT count(*) FROM attendance_sessions a JOIN shift_assignments sa ON sa.id=a.assignment_id WHERE (a.check_in_at AT TIME ZONE 'Asia/Kolkata')::date=(now() AT TIME ZONE 'Asia/Kolkata')::date AND a.check_in_at>sa.starts_at+COALESCE((SELECT (value #>> '{}')::integer FROM settings WHERE key='late_grace_minutes'),0)*interval '1 minute' AND NOT EXISTS(SELECT 1 FROM attendance_sessions prev WHERE prev.assignment_id=a.assignment_id AND prev.id<a.id)))`)
 }
 func (a *API) personalSummary(w http.ResponseWriter, r *http.Request, u auth.User) {
-	a.jsonQuery(w, r, `SELECT json_build_object('sales_ml',COALESCE((SELECT sum(ns.effective_closing_ml-ns.effective_opening_ml) FROM nozzle_sessions ns JOIN attendance_sessions a ON a.id=ns.attendance_id WHERE a.user_id=$1 AND ns.closed_at IS NOT NULL),0),'completed_sessions',(SELECT count(*) FROM attendance_sessions WHERE user_id=$1 AND check_out_at IS NOT NULL),'worked_seconds',COALESCE((SELECT sum(extract(epoch from (check_out_at-check_in_at)))::bigint FROM attendance_sessions WHERE user_id=$1 AND check_out_at IS NOT NULL),0))`, u.ID)
+	a.jsonQuery(w, r, `SELECT json_build_object('sales_ml',COALESCE((SELECT sum(ns.effective_closing_ml-ns.effective_opening_ml-ns.test_ml) FROM nozzle_sessions ns JOIN attendance_sessions a ON a.id=ns.attendance_id WHERE a.user_id=$1 AND ns.closed_at IS NOT NULL),0),'completed_sessions',(SELECT count(*) FROM attendance_sessions WHERE user_id=$1 AND check_out_at IS NOT NULL),'worked_seconds',COALESCE((SELECT sum(extract(epoch from (check_out_at-check_in_at)))::bigint FROM attendance_sessions WHERE user_id=$1 AND check_out_at IS NOT NULL),0))`, u.ID)
 }

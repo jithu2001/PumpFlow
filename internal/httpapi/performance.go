@@ -68,7 +68,7 @@ func (a *API) performanceData(ctx context.Context, r *http.Request) (performance
 	}
 	var data []byte
 	e = a.DB.QueryRow(ctx, `WITH sales_rows AS (
- SELECT a.id,a.user_id,a.check_in_at,a.check_out_at,ns.product_id,p.name AS product,ns.effective_closing_ml-ns.effective_opening_ml AS sales_ml
+ SELECT a.id,a.user_id,a.check_in_at,a.check_out_at,ns.product_id,p.name AS product,ns.effective_closing_ml-ns.effective_opening_ml-ns.test_ml AS sales_ml
  FROM attendance_sessions a JOIN nozzle_sessions ns ON ns.attendance_id=a.id JOIN products p ON p.id=ns.product_id LEFT JOIN shift_assignments sa ON sa.id=a.assignment_id
  WHERE a.check_out_at IS NOT NULL AND ns.closed_at IS NOT NULL AND (a.check_in_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN $1::date AND $2::date AND ($3::bigint=0 OR ns.product_id=$3) AND ($4::bigint=0 OR ns.nozzle_id=$4) AND ($5::bigint=0 OR a.user_id=$5) AND ($6::bigint=0 OR sa.shift_id=$6)
  ), per_session AS (SELECT id,user_id,extract(epoch from (check_out_at-check_in_at))::bigint AS seconds,sum(sales_ml)::bigint AS sales FROM sales_rows GROUP BY id,user_id,check_in_at,check_out_at), totals AS (SELECT user_id,sum(sales)::bigint AS sales,sum(seconds)::bigint AS seconds FROM per_session GROUP BY user_id),

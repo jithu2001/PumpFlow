@@ -56,11 +56,18 @@ func TestStaffCannotSeeMeterReadings(t *testing.T) {
 	if _, err = db.Exec(ctx, string(migration)); err != nil {
 		t.Fatal(err)
 	}
+	extra, migrationErr := os.ReadFile(filepath.Join("..", "..", "migrations", "002_checkout_test_litres.up.sql"))
+	if migrationErr != nil {
+		t.Fatal(migrationErr)
+	}
+	if _, migrationErr = db.Exec(ctx, string(extra)); migrationErr != nil {
+		t.Fatal(migrationErr)
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte("test-password-123"), bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.Exec(ctx, `INSERT INTO users(username,password_hash,name,role) VALUES ('worker',$1,'Worker','staff'),('admin',$1,'Admin','admin'),('trainee',$1,'Trainee','staff')`, string(hash))
+	_, err = db.Exec(ctx, `INSERT INTO users(username,password_hash,name,role) VALUES ('worker',$1,'Worker','staff'),('admin',$1,'Admin','admin'),('trainee',$1,'Trainee','staff'),('incoming',$1,'Incoming','staff'),('admin2',$1,'Second Admin','admin')`, string(hash))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,6 +122,8 @@ func TestStaffCannotSeeMeterReadings(t *testing.T) {
 	staff := login("worker")
 	admin := login("admin")
 	trainee := login("trainee")
+	incoming := login("incoming")
+	secondAdmin := login("admin2")
 
 	staffNozzles := call(staff, http.MethodGet, "/api/nozzles", "", "")
 	if staffNozzles.Code != http.StatusOK {
@@ -227,9 +236,166 @@ func TestStaffCannotSeeMeterReadings(t *testing.T) {
 	if checkin.Code != http.StatusOK {
 		t.Fatalf("check-in: %d %s", checkin.Code, checkin.Body.String())
 	}
-	checkout := call(trainee, http.MethodPost, "/api/attendance/check-out", `{"readings":[{"nozzle_id":1,"litres":"124.000"}]}`, "valid-checkout")
+	payload := `{"readings":[{"nozzle_id":1,"litres":"124.000"}],"tests":[{"nozzle_id":1,"litres":"0.100"}],"prices":[{"product_id":1,"price":"100.00"}]}`
+	checkoutPreview := call(trainee, http.MethodPost, "/api/attendance/check-out/preview", payload, "preview-test")
+	var calculation struct {
+		PreviewToken string `json:"preview_token"`
+		Products     []struct {
+			SalesML int64 `json:"sales_ml"`
+			Amount  int64 `json:"amount_paise"`
+		} `json:"products"`
+	}
+	if checkoutPreview.Code != 200 || json.Unmarshal(checkoutPreview.Body.Bytes(), &calculation) != nil || len(calculation.Products) != 1 || calculation.Products[0].SalesML != 444 || calculation.Products[0].Amount != 4440 || strings.Contains(checkoutPreview.Body.String(), "123456") {
+		t.Fatalf("staff checkout preview: %d %s", checkoutPreview.Code, checkoutPreview.Body.String())
+	}
+	payload = strings.TrimSuffix(payload, "}") + `,"preview_token":"` + calculation.PreviewToken + `"}`
+	checkout := call(trainee, http.MethodPost, "/api/attendance/check-out", payload, "valid-checkout")
 	if checkout.Code != http.StatusOK {
 		t.Fatalf("checkout: %d %s", checkout.Code, checkout.Body.String())
+	}
+	historyAfter := call(admin, http.MethodGet, "/api/history?user_id=3", "", "")
+	var rowsAfter []struct {
+		Sales int64 `json:"sales_ml"`
+		Test  int64 `json:"test_ml"`
+		Price int64 `json:"price_paise_per_litre"`
+	}
+	if historyAfter.Code != 200 || json.Unmarshal(historyAfter.Body.Bytes(), &rowsAfter) != nil || len(rowsAfter) != 1 || rowsAfter[0].Sales != 444 || rowsAfter[0].Test != 100 || rowsAfter[0].Price != 10000 {
+		t.Fatalf("history net sales: %d %s", historyAfter.Code, historyAfter.Body.String())
+	}
+	var today string
+	if err = db.QueryRow(ctx, `SELECT to_char(now() AT TIME ZONE 'Asia/Kolkata','YYYY-MM-DD')`).Scan(&today); err != nil {
+		t.Fatal(err)
+	}
+	analytics := call(admin, http.MethodGet, "/api/analytics?from="+today+"&to="+today+"&user_id=3", "", "")
+	var totals struct {
+		Range int64 `json:"range_ml"`
+	}
+	if analytics.Code != 200 || json.Unmarshal(analytics.Body.Bytes(), &totals) != nil || totals.Range != 444 {
+		t.Fatalf("analytics net sales: %d %s", analytics.Code, analytics.Body.String())
+	}
+	export := call(admin, http.MethodGet, "/api/history.csv?user_id=3", "", "")
+	if export.Code != 200 || !strings.Contains(export.Body.String(), "0.444,0.100,100.00") {
+		t.Fatalf("history CSV: %d %s", export.Code, export.Body.String())
+	}
+
+	// A different opening is reported to a manager; it must not silently change sales.
+	mismatch := call(incoming, http.MethodPost, "/api/attendance/check-in", `{"readings":[{"nozzle_id":1,"litres":"125.000"}]}`, "incoming-mismatch")
+	var mismatchData struct {
+		Code     string `json:"code"`
+		NozzleID int64  `json:"nozzle_id"`
+	}
+	if mismatch.Code != 400 || json.Unmarshal(mismatch.Body.Bytes(), &mismatchData) != nil || mismatchData.Code != "opening_mismatch" || mismatchData.NozzleID != 1 || strings.Contains(mismatch.Body.String(), "124.000") {
+		t.Fatalf("mismatch response: %d %s", mismatch.Code, mismatch.Body.String())
+	}
+	request := call(incoming, http.MethodPost, "/api/attendance/opening-review", `{"nozzle_id":1,"litres":"125.000"}`, "review-request")
+	if request.Code != 200 {
+		t.Fatalf("request manager review: %d %s", request.Code, request.Body.String())
+	}
+	managerNotices := call(admin, http.MethodGet, "/api/notifications", "", "")
+	if managerNotices.Code != 200 || !strings.Contains(managerNotices.Body.String(), "Incoming requests") || !strings.Contains(managerNotices.Body.String(), "125.000") {
+		t.Fatalf("manager notification: %d %s", managerNotices.Code, managerNotices.Body.String())
+	}
+
+	type notificationSummaryResult struct {
+		Unread int `json:"unread_count"`
+		Items  []struct {
+			ID     int64      `json:"id"`
+			ReadAt *time.Time `json:"read_at"`
+		} `json:"items"`
+	}
+	getSummary := func(session testSession) notificationSummaryResult {
+		t.Helper()
+		response := call(session, http.MethodGet, "/api/notifications/summary", "", "")
+		var result notificationSummaryResult
+		if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &result) != nil {
+			t.Fatalf("notification summary: %d %s", response.Code, response.Body.String())
+		}
+		return result
+	}
+	firstSummary, secondSummary := getSummary(admin), getSummary(secondAdmin)
+	if firstSummary.Unread != 1 || secondSummary.Unread != 1 || len(firstSummary.Items) != 1 || len(secondSummary.Items) != 1 {
+		t.Fatalf("initial notifications: %+v %+v", firstSummary, secondSummary)
+	}
+	if response := call(staff, http.MethodGet, "/api/notifications/summary", "", ""); response.Code != 403 {
+		t.Fatalf("staff accessed admin notifications: %d", response.Code)
+	}
+	if response := call(staff, http.MethodPost, "/api/notifications/read-all", "", ""); response.Code != 403 {
+		t.Fatalf("staff marked admin notifications: %d", response.Code)
+	}
+	otherID := secondSummary.Items[0].ID
+	if response := call(admin, http.MethodPost, fmt.Sprintf("/api/notifications/%d/read", otherID), "", ""); response.Code != 404 {
+		t.Fatalf("marked another admin notification: %d", response.Code)
+	}
+	firstID := firstSummary.Items[0].ID
+	if response := call(admin, http.MethodPost, fmt.Sprintf("/api/notifications/%d/read", firstID), "", ""); response.Code != 200 {
+		t.Fatalf("mark notification: %d %s", response.Code, response.Body.String())
+	}
+	firstSummary = getSummary(admin)
+	secondSummary = getSummary(secondAdmin)
+	if firstSummary.Unread != 0 || firstSummary.Items[0].ReadAt == nil || secondSummary.Unread != 1 {
+		t.Fatalf("read isolation: %+v %+v", firstSummary, secondSummary)
+	}
+	_, err = db.Exec(ctx, `INSERT INTO notifications(user_id,message) SELECT 2,'Test notification '||n FROM generate_series(1,101) n`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstSummary = getSummary(admin)
+	if firstSummary.Unread != 101 || len(firstSummary.Items) != 100 || firstSummary.Items[0].ReadAt != nil {
+		t.Fatalf("bounded list or unread count: %+v", firstSummary)
+	}
+	if response := call(admin, http.MethodPost, "/api/notifications/read-all", "", ""); response.Code != 200 {
+		t.Fatalf("mark all: %d", response.Code)
+	}
+	firstSummary = getSummary(admin)
+	secondSummary = getSummary(secondAdmin)
+	if firstSummary.Unread != 0 || secondSummary.Unread != 1 {
+		t.Fatalf("mark all isolation: %+v %+v", firstSummary, secondSummary)
+	}
+	var stillCurrent int64
+	if err = db.QueryRow(ctx, `SELECT current_ml FROM nozzles WHERE id=1`).Scan(&stillCurrent); err != nil || stillCurrent != 124000 {
+		t.Fatalf("request changed nozzle: %d %v", stillCurrent, err)
+	}
+	history := call(admin, http.MethodGet, "/api/nozzles/1/history", "", "")
+	var nozzleRows []struct {
+		ID       int64  `json:"id"`
+		Employee string `json:"employee"`
+	}
+	if history.Code != 200 || json.Unmarshal(history.Body.Bytes(), &nozzleRows) != nil || len(nozzleRows) != 1 || nozzleRows[0].Employee != "Trainee" {
+		t.Fatalf("last nozzle history: %d %s", history.Code, history.Body.String())
+	}
+	correctionBody := fmt.Sprintf(`{"session_id":%d,"litres":"125.000","reason":"verify opening","confirm_next":false}`, nozzleRows[0].ID)
+	forbidden := call(incoming, http.MethodPost, "/api/corrections/preview", correctionBody, "staff-correct")
+	if forbidden.Code != http.StatusForbidden {
+		t.Fatalf("staff correction status: %d", forbidden.Code)
+	}
+	correctedPreview := call(admin, http.MethodPost, "/api/corrections/preview", correctionBody, "preview-last")
+	var correctionImpact struct {
+		PreviousSales  int64  `json:"previous_sales_ml"`
+		CorrectedSales int64  `json:"corrected_sales_ml"`
+		PreviewToken   string `json:"preview_token"`
+	}
+	if correctedPreview.Code != 200 || json.Unmarshal(correctedPreview.Body.Bytes(), &correctionImpact) != nil || correctionImpact.PreviousSales != 444 || correctionImpact.CorrectedSales != 1444 {
+		t.Fatalf("correction preview: %d %s", correctedPreview.Code, correctedPreview.Body.String())
+	}
+	confirmation := fmt.Sprintf(`{"session_id":%d,"litres":"125.000","reason":"verify opening","confirm_next":true,"preview_token":%q}`, nozzleRows[0].ID, correctionImpact.PreviewToken)
+	corrected := call(admin, http.MethodPost, "/api/corrections/confirm", confirmation, "correct-last-reading")
+	if corrected.Code != 200 {
+		t.Fatalf("correction confirm: %d %s", corrected.Code, corrected.Body.String())
+	}
+	analytics = call(admin, http.MethodGet, "/api/analytics?from="+today+"&to="+today+"&user_id=3", "", "")
+	if analytics.Code != 200 || json.Unmarshal(analytics.Body.Bytes(), &totals) != nil || totals.Range != 1444 {
+		t.Fatalf("updated previous staff sales: %d %s", analytics.Code, analytics.Body.String())
+	}
+	export = call(admin, http.MethodGet, "/api/history.csv?user_id=3", "", "")
+	if export.Code != 200 || !strings.Contains(export.Body.String(), "1.444,0.100,100.00") {
+		t.Fatalf("corrected sales CSV: %d %s", export.Code, export.Body.String())
+	}
+	if err = db.QueryRow(ctx, `SELECT submitted_closing_ml FROM nozzle_sessions WHERE id=$1`, nozzleRows[0].ID).Scan(&stillCurrent); err != nil || stillCurrent != 124000 {
+		t.Fatalf("original submission changed: %d %v", stillCurrent, err)
+	}
+	retryCheckIn := call(incoming, http.MethodPost, "/api/attendance/check-in", `{"readings":[{"nozzle_id":1,"litres":"125.000"}]}`, "incoming-checkin")
+	if retryCheckIn.Code != 200 {
+		t.Fatalf("check-in after correction: %d %s", retryCheckIn.Code, retryCheckIn.Body.String())
 	}
 
 	correction := meter.Correction{SessionID: 1, Litres: "110.222", Reason: "test correction", ConfirmNext: true}

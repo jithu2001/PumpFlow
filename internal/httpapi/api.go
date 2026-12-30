@@ -113,7 +113,9 @@ func (a *API) Routes() http.Handler {
 	m.HandleFunc("POST /api/attendance/{id}/review", a.protected(true, a.reviewComplete))
 	m.HandleFunc("GET /api/attendance/current", a.protected(false, a.current))
 	m.HandleFunc("POST /api/attendance/check-in", a.protected(false, a.checkin))
+	m.HandleFunc("POST /api/attendance/opening-review", a.protected(false, a.requestOpeningReview))
 	m.HandleFunc("POST /api/attendance/check-out", a.protected(false, a.checkout))
+	m.HandleFunc("POST /api/attendance/check-out/preview", a.protected(false, a.checkoutPreview))
 	m.HandleFunc("GET /api/work-hours", a.protected(true, a.workHours))
 	m.HandleFunc("GET /api/work-hours.csv", a.protected(true, a.workHoursCSV))
 	m.HandleFunc("GET /api/performance", a.protected(true, a.performance))
@@ -135,6 +137,9 @@ func (a *API) Routes() http.Handler {
 	m.HandleFunc("GET /api/history.csv", a.protected(true, a.historyCSV))
 	m.HandleFunc("GET /api/history", a.protected(true, a.history))
 	m.HandleFunc("GET /api/notifications", a.protected(false, a.notifications))
+	m.HandleFunc("GET /api/notifications/summary", a.protected(true, a.notificationSummary))
+	m.HandleFunc("POST /api/notifications/{id}/read", a.protected(true, a.notificationRead))
+	m.HandleFunc("POST /api/notifications/read-all", a.protected(true, a.notificationsReadAll))
 	return m
 }
 func (a *API) login(w http.ResponseWriter, r *http.Request) {
@@ -257,7 +262,7 @@ func (a *API) create(w http.ResponseWriter, r *http.Request, u auth.User, kind, 
 	respond(w, 201, map[string]int64{"id": id})
 }
 func (a *API) current(w http.ResponseWriter, r *http.Request, u auth.User) {
-	a.jsonQuery(w, r, `SELECT COALESCE((SELECT json_build_object('id',a.id,'check_in_at',a.check_in_at,'nozzles',COALESCE((SELECT json_agg(CASE WHEN $2::boolean THEN jsonb_build_object('id',n.id,'identifier',n.identifier,'effective_opening_ml',ns.effective_opening_ml) ELSE jsonb_build_object('id',n.id,'identifier',n.identifier) END ORDER BY n.id) FROM nozzle_sessions ns JOIN nozzles n ON n.id=ns.nozzle_id WHERE ns.attendance_id=a.id),'[]'::json)) FROM attendance_sessions a WHERE a.user_id=$1 AND a.check_out_at IS NULL),'null'::json)`, u.ID, u.Role == "admin")
+	a.jsonQuery(w, r, `SELECT COALESCE((SELECT json_build_object('id',a.id,'check_in_at',a.check_in_at,'nozzles',COALESCE((SELECT json_agg(CASE WHEN $2::boolean THEN jsonb_build_object('id',n.id,'identifier',n.identifier,'product_id',ns.product_id,'product',p.name,'effective_opening_ml',ns.effective_opening_ml) ELSE jsonb_build_object('id',n.id,'identifier',n.identifier,'product_id',ns.product_id,'product',p.name) END ORDER BY n.id) FROM nozzle_sessions ns JOIN nozzles n ON n.id=ns.nozzle_id JOIN products p ON p.id=ns.product_id WHERE ns.attendance_id=a.id),'[]'::json)) FROM attendance_sessions a WHERE a.user_id=$1 AND a.check_out_at IS NULL),'null'::json)`, u.ID, u.Role == "admin")
 }
 func (a *API) checkin(w http.ResponseWriter, r *http.Request, u auth.User) {
 	var v meter.CheckIn
@@ -266,6 +271,11 @@ func (a *API) checkin(w http.ResponseWriter, r *http.Request, u auth.User) {
 	}
 	res, e := a.Meter.CheckIn(r.Context(), u.ID, r.Header.Get("Idempotency-Key"), v)
 	if e != nil {
+		var mismatch *meter.OpeningMismatchError
+		if errors.As(e, &mismatch) {
+			respond(w, 400, map[string]any{"error": mismatch.Error(), "code": "opening_mismatch", "nozzle_id": mismatch.NozzleID})
+			return
+		}
 		operationFailure(w, e)
 		return
 	}
@@ -279,6 +289,18 @@ func (a *API) checkout(w http.ResponseWriter, r *http.Request, u auth.User) {
 	res, e := a.Meter.CheckOut(r.Context(), u.ID, r.Header.Get("Idempotency-Key"), v)
 	if e != nil {
 		operationFailure(w, e)
+		return
+	}
+	respond(w, 200, res)
+}
+func (a *API) checkoutPreview(w http.ResponseWriter, r *http.Request, u auth.User) {
+	var v meter.CheckOut
+	if !decode(w, r, &v) {
+		return
+	}
+	res, err := a.Meter.PreviewCheckout(r.Context(), u.ID, v)
+	if err != nil {
+		operationFailure(w, err)
 		return
 	}
 	respond(w, 200, res)
@@ -345,7 +367,7 @@ func (a *API) history(w http.ResponseWriter, r *http.Request, u auth.User) {
 		failure(w, 400, e.Error())
 		return
 	}
-	a.jsonQuery(w, r, `SELECT COALESCE(json_agg(row_to_json(q)),'[]'::json) FROM (SELECT a.id AS attendance_id,a.check_in_at,a.check_out_at,s.name AS shift,CASE WHEN a.check_out_at IS NOT NULL THEN extract(epoch from (a.check_out_at-a.check_in_at))::bigint END AS worked_seconds,CASE WHEN sa.id IS NOT NULL AND prev.session_count=0 THEN CASE WHEN a.check_in_at > sa.starts_at + COALESCE((SELECT (value #>> '{}')::integer FROM settings WHERE key='late_grace_minutes'),0) * interval '1 minute' THEN greatest(0,extract(epoch from (a.check_in_at-sa.starts_at)))::bigint ELSE 0 END END AS late_seconds,CASE WHEN sa.id IS NOT NULL AND a.check_out_at IS NOT NULL THEN (greatest(0,prev.worked_seconds+extract(epoch from (a.check_out_at-a.check_in_at))-extract(epoch from (sa.ends_at-sa.starts_at)))-greatest(0,prev.worked_seconds-extract(epoch from (sa.ends_at-sa.starts_at))))::bigint END AS overtime_seconds,n.identifier,p.name AS product,ns.id AS nozzle_session_id,ns.submitted_opening_ml,ns.submitted_closing_ml,ns.effective_opening_ml,ns.effective_closing_ml,CASE WHEN ns.closed_at IS NOT NULL THEN ns.effective_closing_ml-ns.effective_opening_ml END AS sales_ml FROM attendance_sessions a LEFT JOIN shift_assignments sa ON sa.id=a.assignment_id LEFT JOIN shifts s ON s.id=sa.shift_id LEFT JOIN LATERAL (SELECT count(*) AS session_count,COALESCE(sum(extract(epoch from (prior.check_out_at-prior.check_in_at))) FILTER (WHERE prior.check_out_at IS NOT NULL),0) AS worked_seconds FROM attendance_sessions prior WHERE prior.assignment_id=sa.id AND prior.id<a.id) prev ON true JOIN nozzle_sessions ns ON ns.attendance_id=a.id JOIN nozzles n ON n.id=ns.nozzle_id JOIN products p ON p.id=ns.product_id WHERE a.user_id=$1 ORDER BY a.id DESC, n.id LIMIT 500 OFFSET $2) q`, user, offset)
+	a.jsonQuery(w, r, `SELECT COALESCE(json_agg(row_to_json(q)),'[]'::json) FROM (SELECT a.id AS attendance_id,a.check_in_at,a.check_out_at,s.name AS shift,CASE WHEN a.check_out_at IS NOT NULL THEN extract(epoch from (a.check_out_at-a.check_in_at))::bigint END AS worked_seconds,CASE WHEN sa.id IS NOT NULL AND prev.session_count=0 THEN CASE WHEN a.check_in_at > sa.starts_at + COALESCE((SELECT (value #>> '{}')::integer FROM settings WHERE key='late_grace_minutes'),0) * interval '1 minute' THEN greatest(0,extract(epoch from (a.check_in_at-sa.starts_at)))::bigint ELSE 0 END END AS late_seconds,CASE WHEN sa.id IS NOT NULL AND a.check_out_at IS NOT NULL THEN (greatest(0,prev.worked_seconds+extract(epoch from (a.check_out_at-a.check_in_at))-extract(epoch from (sa.ends_at-sa.starts_at)))-greatest(0,prev.worked_seconds-extract(epoch from (sa.ends_at-sa.starts_at))))::bigint END AS overtime_seconds,n.identifier,p.name AS product,ns.id AS nozzle_session_id,ns.submitted_opening_ml,ns.submitted_closing_ml,ns.effective_opening_ml,ns.effective_closing_ml,ns.test_ml,ns.price_paise_per_litre,CASE WHEN ns.closed_at IS NOT NULL THEN ns.effective_closing_ml-ns.effective_opening_ml-ns.test_ml END AS sales_ml FROM attendance_sessions a LEFT JOIN shift_assignments sa ON sa.id=a.assignment_id LEFT JOIN shifts s ON s.id=sa.shift_id LEFT JOIN LATERAL (SELECT count(*) AS session_count,COALESCE(sum(extract(epoch from (prior.check_out_at-prior.check_in_at))) FILTER (WHERE prior.check_out_at IS NOT NULL),0) AS worked_seconds FROM attendance_sessions prior WHERE prior.assignment_id=sa.id AND prior.id<a.id) prev ON true JOIN nozzle_sessions ns ON ns.attendance_id=a.id JOIN nozzles n ON n.id=ns.nozzle_id JOIN products p ON p.id=ns.product_id WHERE a.user_id=$1 ORDER BY a.id DESC, n.id LIMIT 500 OFFSET $2) q`, user, offset)
 }
 func (a *API) notifications(w http.ResponseWriter, r *http.Request, u auth.User) {
 	// Older correction notifications include the effective reading in their text.

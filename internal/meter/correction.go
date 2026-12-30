@@ -62,21 +62,21 @@ func correctionImpact(ctx context.Context, tx pgx.Tx, c Correction) (Impact, int
 	if e != nil {
 		return out, 0, e
 	}
-	var effectiveOpening int64
+	var effectiveOpening, testML int64
 	var closed bool
-	e = tx.QueryRow(ctx, "SELECT id,nozzle_id,submitted_opening_ml,submitted_closing_ml,effective_opening_ml,effective_closing_ml,closed_at IS NOT NULL FROM nozzle_sessions WHERE id=$1 AND closed_at IS NOT NULL FOR UPDATE", c.SessionID).Scan(&out.SessionID, &out.NozzleID, &out.OriginalOpeningML, &out.OriginalClosingML, &effectiveOpening, &out.PreviousClosingML, &closed)
+	e = tx.QueryRow(ctx, "SELECT id,nozzle_id,submitted_opening_ml,submitted_closing_ml,effective_opening_ml,effective_closing_ml,closed_at IS NOT NULL,test_ml FROM nozzle_sessions WHERE id=$1 AND closed_at IS NOT NULL FOR UPDATE", c.SessionID).Scan(&out.SessionID, &out.NozzleID, &out.OriginalOpeningML, &out.OriginalClosingML, &effectiveOpening, &out.PreviousClosingML, &closed, &testML)
 	if errors.Is(e, pgx.ErrNoRows) {
 		return out, 0, errors.New("only completed sessions can be corrected")
 	}
 	if e != nil {
 		return out, 0, e
 	}
-	if v < effectiveOpening {
+	if v < effectiveOpening || v-effectiveOpening < testML {
 		return out, 0, errors.New("corrected reading would produce negative sales")
 	}
 	out.CorrectedClosingML = v
-	out.PreviousSalesML = out.PreviousClosingML - effectiveOpening
-	out.CorrectedSalesML = v - effectiveOpening
+	out.PreviousSalesML = out.PreviousClosingML - effectiveOpening - testML
+	out.CorrectedSalesML = v - effectiveOpening - testML
 	out.ExpectedOpeningML = current
 	// A reset immediately after this session starts a new independent meter epoch.
 	// Its original previous reading remains immutable; only its effective boundary changes.
@@ -99,9 +99,9 @@ func correctionImpact(ctx context.Context, tx pgx.Tx, c Correction) (Impact, int
 		return out, 0, nil
 	}
 
-	var nextID, nextOpening, nextUser int64
+	var nextID, nextOpening, nextUser, nextTest int64
 	var nextClosing *int64
-	e = tx.QueryRow(ctx, "SELECT ns.id,ns.effective_opening_ml,ns.effective_closing_ml,a.user_id FROM nozzle_sessions ns JOIN attendance_sessions a ON a.id=ns.attendance_id WHERE ns.nozzle_id=$1 AND ns.id>$2 ORDER BY ns.id LIMIT 1 FOR UPDATE OF ns", nozzle, c.SessionID).Scan(&nextID, &nextOpening, &nextClosing, &nextUser)
+	e = tx.QueryRow(ctx, "SELECT ns.id,ns.effective_opening_ml,ns.effective_closing_ml,a.user_id,ns.test_ml FROM nozzle_sessions ns JOIN attendance_sessions a ON a.id=ns.attendance_id WHERE ns.nozzle_id=$1 AND ns.id>$2 ORDER BY ns.id LIMIT 1 FOR UPDATE OF ns", nozzle, c.SessionID).Scan(&nextID, &nextOpening, &nextClosing, &nextUser, &nextTest)
 	if e != nil && !errors.Is(e, pgx.ErrNoRows) {
 		return out, 0, e
 	}
@@ -109,7 +109,7 @@ func correctionImpact(ctx context.Context, tx pgx.Tx, c Correction) (Impact, int
 		if nextOpening != out.PreviousClosingML {
 			return out, 0, errors.New("meter history is inconsistent")
 		}
-		if nextClosing != nil && v > *nextClosing {
+		if nextClosing != nil && (v > *nextClosing || *nextClosing-v < nextTest) {
 			return out, 0, errors.New("corrected reading would make the next session negative")
 		}
 		out.NextSessionID = &nextID
@@ -121,8 +121,8 @@ func correctionImpact(ctx context.Context, tx pgx.Tx, c Correction) (Impact, int
 			out.ExpectedOpeningML = v
 		}
 		if nextClosing != nil {
-			before := *nextClosing - nextOpening
-			after := *nextClosing - v
+			before := *nextClosing - nextOpening - nextTest
+			after := *nextClosing - v - nextTest
 			out.NextPreviousSalesML = &before
 			out.NextCorrectedSalesML = &after
 		}

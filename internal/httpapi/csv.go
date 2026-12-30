@@ -25,6 +25,12 @@ func csvLitres(n *int64) string {
 	}
 	return fmt.Sprintf("%d.%03d", *n/1000, *n%1000)
 }
+func csvPrice(n *int64) string {
+	if n == nil {
+		return ""
+	}
+	return fmt.Sprintf("%d.%02d", *n/100, *n%100)
+}
 func (a *API) historyCSV(w http.ResponseWriter, r *http.Request, u auth.User) {
 	user := u.ID
 	if u.Role == "admin" && r.URL.Query().Get("user_id") != "" {
@@ -35,7 +41,7 @@ func (a *API) historyCSV(w http.ResponseWriter, r *http.Request, u auth.User) {
 		}
 		user = id
 	}
-	rows, e := a.DB.Query(r.Context(), `SELECT u.name,a.check_in_at,a.check_out_at,n.identifier,p.name,ns.effective_opening_ml,ns.effective_closing_ml,CASE WHEN ns.closed_at IS NOT NULL THEN ns.effective_closing_ml-ns.effective_opening_ml END FROM attendance_sessions a JOIN users u ON u.id=a.user_id JOIN nozzle_sessions ns ON ns.attendance_id=a.id JOIN nozzles n ON n.id=ns.nozzle_id JOIN products p ON p.id=ns.product_id WHERE a.user_id=$1 ORDER BY a.id DESC,n.id`, user)
+	rows, e := a.DB.Query(r.Context(), `SELECT u.name,a.check_in_at,a.check_out_at,n.identifier,p.name,ns.effective_opening_ml,ns.effective_closing_ml,CASE WHEN ns.closed_at IS NOT NULL THEN ns.effective_closing_ml-ns.effective_opening_ml-ns.test_ml END,ns.test_ml,ns.price_paise_per_litre FROM attendance_sessions a JOIN users u ON u.id=a.user_id JOIN nozzle_sessions ns ON ns.attendance_id=a.id JOIN nozzles n ON n.id=ns.nozzle_id JOIN products p ON p.id=ns.product_id WHERE a.user_id=$1 ORDER BY a.id DESC,n.id`, user)
 	if e != nil {
 		failure(w, 500, "database request failed")
 		return
@@ -50,21 +56,21 @@ func (a *API) historyCSV(w http.ResponseWriter, r *http.Request, u auth.User) {
 	w.Header().Set("Content-Disposition", `attachment; filename="pumpflow-attendance.csv"`)
 	w.Header().Set("Cache-Control", "no-store")
 	out := csv.NewWriter(w)
-	out.Write([]string{"Employee", "Check-in (Asia/Kolkata)", "Checkout (Asia/Kolkata)", "Nozzle", "Product", "Effective opening (L)", "Effective closing (L)", "Confirmed sales (L)"})
+	out.Write([]string{"Employee", "Check-in (Asia/Kolkata)", "Checkout (Asia/Kolkata)", "Nozzle", "Product", "Effective opening (L)", "Effective closing (L)", "Confirmed sales (L)", "Test litres (L)", "Price per litre"})
 	for rows.Next() {
 		var employee, nozzle, product string
 		var start time.Time
 		var end *time.Time
-		var opening int64
-		var closing, sales *int64
-		if e = rows.Scan(&employee, &start, &end, &nozzle, &product, &opening, &closing, &sales); e != nil {
+		var opening, testML int64
+		var closing, sales, price *int64
+		if e = rows.Scan(&employee, &start, &end, &nozzle, &product, &opening, &closing, &sales, &testML, &price); e != nil {
 			break
 		}
 		endText := ""
 		if end != nil {
 			endText = end.In(loc).Format(time.RFC3339)
 		}
-		if e = out.Write([]string{csvText(employee), start.In(loc).Format(time.RFC3339), endText, csvText(nozzle), csvText(product), csvLitres(&opening), csvLitres(closing), csvLitres(sales)}); e != nil {
+		if e = out.Write([]string{csvText(employee), start.In(loc).Format(time.RFC3339), endText, csvText(nozzle), csvText(product), csvLitres(&opening), csvLitres(closing), csvLitres(sales), csvLitres(&testML), csvPrice(price)}); e != nil {
 			break
 		}
 	}
@@ -121,7 +127,7 @@ func (a *API) salesCSV(w http.ResponseWriter, r *http.Request, u auth.User) {
 		failure(w, 400, "invalid report group")
 		return
 	}
-	rows, e := a.DB.Query(r.Context(), `SELECT CASE $7::text WHEN 'daily' THEN to_char((a.check_in_at AT TIME ZONE 'Asia/Kolkata')::date,'YYYY-MM-DD') WHEN 'weekly' THEN to_char(date_trunc('week',a.check_in_at AT TIME ZONE 'Asia/Kolkata'),'YYYY-MM-DD') WHEN 'monthly' THEN to_char(a.check_in_at AT TIME ZONE 'Asia/Kolkata','YYYY-MM') WHEN 'product' THEN p.name WHEN 'employee' THEN u.name WHEN 'nozzle' THEN n.identifier WHEN 'shift' THEN COALESCE(s.name,'Unscheduled') END AS label, CASE $7::text WHEN 'product' THEN p.id WHEN 'employee' THEN u.id WHEN 'nozzle' THEN n.id WHEN 'shift' THEN COALESCE(s.id,0) ELSE 0 END AS group_id, sum(ns.effective_closing_ml-ns.effective_opening_ml)::bigint, count(DISTINCT a.id) FROM nozzle_sessions ns JOIN attendance_sessions a ON a.id=ns.attendance_id JOIN products p ON p.id=ns.product_id JOIN nozzles n ON n.id=ns.nozzle_id JOIN users u ON u.id=a.user_id LEFT JOIN shift_assignments sa ON sa.id=a.assignment_id LEFT JOIN shifts s ON s.id=sa.shift_id WHERE ns.closed_at IS NOT NULL AND (a.check_in_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN $1::date AND $2::date AND ($3::bigint=0 OR p.id=$3) AND ($4::bigint=0 OR n.id=$4) AND ($5::bigint=0 OR u.id=$5) AND ($6::bigint=0 OR s.id=$6) GROUP BY 1,2 ORDER BY 1,2`, from, to, ids[0], ids[1], ids[2], ids[3], group)
+	rows, e := a.DB.Query(r.Context(), `SELECT CASE $7::text WHEN 'daily' THEN to_char((a.check_in_at AT TIME ZONE 'Asia/Kolkata')::date,'YYYY-MM-DD') WHEN 'weekly' THEN to_char(date_trunc('week',a.check_in_at AT TIME ZONE 'Asia/Kolkata'),'YYYY-MM-DD') WHEN 'monthly' THEN to_char(a.check_in_at AT TIME ZONE 'Asia/Kolkata','YYYY-MM') WHEN 'product' THEN p.name WHEN 'employee' THEN u.name WHEN 'nozzle' THEN n.identifier WHEN 'shift' THEN COALESCE(s.name,'Unscheduled') END AS label, CASE $7::text WHEN 'product' THEN p.id WHEN 'employee' THEN u.id WHEN 'nozzle' THEN n.id WHEN 'shift' THEN COALESCE(s.id,0) ELSE 0 END AS group_id, sum(ns.effective_closing_ml-ns.effective_opening_ml-ns.test_ml)::bigint, count(DISTINCT a.id) FROM nozzle_sessions ns JOIN attendance_sessions a ON a.id=ns.attendance_id JOIN products p ON p.id=ns.product_id JOIN nozzles n ON n.id=ns.nozzle_id JOIN users u ON u.id=a.user_id LEFT JOIN shift_assignments sa ON sa.id=a.assignment_id LEFT JOIN shifts s ON s.id=sa.shift_id WHERE ns.closed_at IS NOT NULL AND (a.check_in_at AT TIME ZONE 'Asia/Kolkata')::date BETWEEN $1::date AND $2::date AND ($3::bigint=0 OR p.id=$3) AND ($4::bigint=0 OR n.id=$4) AND ($5::bigint=0 OR u.id=$5) AND ($6::bigint=0 OR s.id=$6) GROUP BY 1,2 ORDER BY 1,2`, from, to, ids[0], ids[1], ids[2], ids[3], group)
 	if e != nil {
 		failure(w, 500, "database request failed")
 		return
@@ -204,7 +210,7 @@ func (a *API) readingsCSV(w http.ResponseWriter, r *http.Request, u auth.User) {
 			return
 		}
 	}
-	rows, e := a.DB.Query(r.Context(), `SELECT ns.id,n.identifier,p.name,u.name,a.check_in_at,a.check_out_at,ns.submitted_opening_ml,ns.effective_opening_ml,ns.submitted_closing_ml,ns.effective_closing_ml,CASE WHEN ns.closed_at IS NULL THEN NULL ELSE ns.effective_closing_ml-ns.effective_opening_ml END FROM nozzle_sessions ns JOIN nozzles n ON n.id=ns.nozzle_id JOIN products p ON p.id=ns.product_id JOIN attendance_sessions a ON a.id=ns.attendance_id JOIN users u ON u.id=a.user_id WHERE ($1::bigint=0 OR n.id=$1) ORDER BY ns.id DESC`, nozzleID)
+	rows, e := a.DB.Query(r.Context(), `SELECT ns.id,n.identifier,p.name,u.name,a.check_in_at,a.check_out_at,ns.submitted_opening_ml,ns.effective_opening_ml,ns.submitted_closing_ml,ns.effective_closing_ml,CASE WHEN ns.closed_at IS NULL THEN NULL ELSE ns.effective_closing_ml-ns.effective_opening_ml-ns.test_ml END,ns.test_ml,ns.price_paise_per_litre FROM nozzle_sessions ns JOIN nozzles n ON n.id=ns.nozzle_id JOIN products p ON p.id=ns.product_id JOIN attendance_sessions a ON a.id=ns.attendance_id JOIN users u ON u.id=a.user_id WHERE ($1::bigint=0 OR n.id=$1) ORDER BY ns.id DESC`, nozzleID)
 	if e != nil {
 		failure(w, 500, "database request failed")
 		return
@@ -219,21 +225,21 @@ func (a *API) readingsCSV(w http.ResponseWriter, r *http.Request, u auth.User) {
 	w.Header().Set("Content-Disposition", `attachment; filename="pumpflow-readings.csv"`)
 	w.Header().Set("Cache-Control", "no-store")
 	out := csv.NewWriter(w)
-	out.Write([]string{"Session ID", "Nozzle", "Product", "Employee", "Check-in (Asia/Kolkata)", "Checkout (Asia/Kolkata)", "Submitted opening (L)", "Effective opening (L)", "Submitted closing (L)", "Effective closing (L)", "Confirmed sales (L)"})
+	out.Write([]string{"Session ID", "Nozzle", "Product", "Employee", "Check-in (Asia/Kolkata)", "Checkout (Asia/Kolkata)", "Submitted opening (L)", "Effective opening (L)", "Submitted closing (L)", "Effective closing (L)", "Confirmed sales (L)", "Test litres (L)", "Price per litre"})
 	for rows.Next() {
-		var id, submittedOpen, effectiveOpen int64
-		var submittedClose, effectiveClose, sales *int64
+		var id, submittedOpen, effectiveOpen, testML int64
+		var submittedClose, effectiveClose, sales, price *int64
 		var nozzle, product, employee string
 		var start time.Time
 		var end *time.Time
-		if e = rows.Scan(&id, &nozzle, &product, &employee, &start, &end, &submittedOpen, &effectiveOpen, &submittedClose, &effectiveClose, &sales); e != nil {
+		if e = rows.Scan(&id, &nozzle, &product, &employee, &start, &end, &submittedOpen, &effectiveOpen, &submittedClose, &effectiveClose, &sales, &testML, &price); e != nil {
 			break
 		}
 		endText := ""
 		if end != nil {
 			endText = end.In(loc).Format(time.RFC3339)
 		}
-		if e = out.Write([]string{strconv.FormatInt(id, 10), csvText(nozzle), csvText(product), csvText(employee), start.In(loc).Format(time.RFC3339), endText, csvLitres(&submittedOpen), csvLitres(&effectiveOpen), csvLitres(submittedClose), csvLitres(effectiveClose), csvLitres(sales)}); e != nil {
+		if e = out.Write([]string{strconv.FormatInt(id, 10), csvText(nozzle), csvText(product), csvText(employee), start.In(loc).Format(time.RFC3339), endText, csvLitres(&submittedOpen), csvLitres(&effectiveOpen), csvLitres(submittedClose), csvLitres(effectiveClose), csvLitres(sales), csvLitres(&testML), csvPrice(price)}); e != nil {
 			break
 		}
 	}

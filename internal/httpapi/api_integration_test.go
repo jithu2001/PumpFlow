@@ -50,6 +50,13 @@ func TestAuthenticationAndAuthorization(t *testing.T) {
 	if _, e = db.Exec(ctx, string(sql)); e != nil {
 		t.Fatal(e)
 	}
+	extra, migrationErr := os.ReadFile(filepath.Join("..", "..", "migrations", "002_checkout_test_litres.up.sql"))
+	if migrationErr != nil {
+		t.Fatal(migrationErr)
+	}
+	if _, migrationErr = db.Exec(ctx, string(extra)); migrationErr != nil {
+		t.Fatal(migrationErr)
+	}
 	password, _ := bcrypt.GenerateFromPassword([]byte("correct-horse-battery"), bcrypt.MinCost)
 	_, e = db.Exec(ctx, "INSERT INTO users(username,password_hash,name,role) VALUES('worker',$1,'Worker','staff')", string(password))
 	if e != nil {

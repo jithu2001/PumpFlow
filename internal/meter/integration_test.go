@@ -44,6 +44,13 @@ func testDB(t *testing.T) *pgxpool.Pool {
 	if _, e = db.Exec(ctx, string(sql)); e != nil {
 		t.Fatal(e)
 	}
+	extra, migrationErr := os.ReadFile(filepath.Join("..", "..", "migrations", "002_checkout_test_litres.up.sql"))
+	if migrationErr != nil {
+		t.Fatal(migrationErr)
+	}
+	if _, migrationErr = db.Exec(ctx, string(extra)); migrationErr != nil {
+		t.Fatal(migrationErr)
+	}
 	t.Cleanup(func() { db.Close(); base.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); base.Close() })
 	return db
 }
@@ -501,5 +508,94 @@ func TestCorrectionRacingCheckoutKeepsBoundaryConsistent(t *testing.T) {
 	}
 	if firstClose != nextOpen || nextClose != 15000 || current != 15000 {
 		t.Fatalf("inconsistent chain: %d %d %d %d", firstClose, nextOpen, nextClose, current)
+	}
+}
+
+func TestCheckoutTestLitresPricesAndCorrections(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	_, err := db.Exec(ctx, `INSERT INTO users(username,password_hash,name,role) VALUES ('alice','x','Alice','staff'),('admin','x','Admin','admin');
+ INSERT INTO products(name) VALUES ('Diesel'),('Petrol E20');
+ INSERT INTO nozzles(identifier,name,product_id,initial_ml,current_ml) VALUES ('D1','Diesel 1',1,100000,100000),('D2','Diesel 2',1,200000,200000),('P1','Petrol',2,50000,50000)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := Service{db}
+	_, err = svc.CheckIn(ctx, 1, "checkout-input", CheckIn{Readings: []Reading{{1, "100"}, {2, "200"}, {3, "50"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := CheckOut{Readings: []Reading{{1, "120"}, {2, "210"}, {3, "60"}}, Tests: []Reading{{1, "5"}, {2, "0.5"}, {3, "1"}}, Prices: []ProductPrice{{1, "95.25"}, {2, "104.10"}}}
+	preview, err := svc.PreviewCheckout(ctx, 1, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preview.Products) != 2 || preview.Products[0].SalesML != 24500 || preview.Products[0].TestML != 5500 || *preview.Products[0].AmountPaise != 233363 || preview.Products[1].SalesML != 9000 || *preview.Products[1].AmountPaise != 93690 {
+		t.Fatalf("unexpected product totals: %+v", preview.Products)
+	}
+	var closed bool
+	var reading int64
+	if err = db.QueryRow(ctx, `SELECT check_out_at IS NOT NULL FROM attendance_sessions WHERE id=$1`, preview.AttendanceID).Scan(&closed); err != nil || closed {
+		t.Fatalf("preview closed session: %v %v", closed, err)
+	}
+	if err = db.QueryRow(ctx, `SELECT current_ml FROM nozzles WHERE id=1`).Scan(&reading); err != nil || reading != 100000 {
+		t.Fatalf("preview changed reading: %d %v", reading, err)
+	}
+	invalid := input
+	invalid.Tests = []Reading{{1, "21"}}
+	if _, err = svc.PreviewCheckout(ctx, 1, invalid); err == nil {
+		t.Fatal("test litres greater than dispensed accepted")
+	}
+	invalid = input
+	invalid.Prices = []ProductPrice{{1, "1.001"}}
+	if _, err = svc.PreviewCheckout(ctx, 1, invalid); err == nil {
+		t.Fatal("price with fractional paise accepted")
+	}
+	invalid = input
+	invalid.PreviewToken = preview.PreviewToken
+	invalid.Tests = []Reading{{1, "4"}}
+	if _, err = svc.CheckOut(ctx, 1, "checkout-stale", invalid); err == nil {
+		t.Fatal("stale preview accepted")
+	}
+	input.PreviewToken = preview.PreviewToken
+	result, err := svc.CheckOut(ctx, 1, "checkout-finished", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry, err := svc.CheckOut(ctx, 1, "checkout-finished", input)
+	if err != nil || retry.AttendanceID != result.AttendanceID || *retry.Products[0].AmountPaise != 233363 {
+		t.Fatalf("idempotent retry: %+v %v", retry, err)
+	}
+	var test, price, sales int64
+	if err = db.QueryRow(ctx, `SELECT test_ml,price_paise_per_litre,effective_closing_ml-effective_opening_ml-test_ml FROM nozzle_sessions WHERE nozzle_id=1`).Scan(&test, &price, &sales); err != nil || test != 5000 || price != 9525 || sales != 15000 {
+		t.Fatalf("persisted test and price: %d %d %d %v", test, price, sales, err)
+	}
+	if _, err = svc.PreviewCorrection(ctx, Correction{SessionID: 1, Litres: "104", Reason: "too low"}); err == nil {
+		t.Fatal("correction below test litres accepted")
+	}
+	correction := Correction{SessionID: 1, Litres: "123", Reason: "correct reading"}
+	impact, err := svc.PreviewCorrection(ctx, correction)
+	if err != nil || impact.PreviousSalesML != 15000 || impact.CorrectedSalesML != 18000 {
+		t.Fatalf("net correction preview: %+v %v", impact, err)
+	}
+	correction.PreviewToken = impact.PreviewToken
+	if _, err = svc.Correct(ctx, 2, "correction-test", correction); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.QueryRow(ctx, `SELECT effective_closing_ml-effective_opening_ml-test_ml FROM nozzle_sessions WHERE id=1`).Scan(&sales); err != nil || sales != 18000 {
+		t.Fatalf("corrected net sales: %d %v", sales, err)
+	}
+	if _, err = svc.CheckIn(ctx, 1, "second-session-in", CheckIn{Readings: []Reading{{1, "123"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.CheckOut(ctx, 1, "second-session-out", CheckOut{Readings: []Reading{{1, "133"}}, Tests: []Reading{{1, "4"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = svc.PreviewCorrection(ctx, Correction{SessionID: 1, Litres: "130", Reason: "invalid next session"}); err == nil {
+		t.Fatal("correction making next net sales negative accepted")
+	}
+	nextImpact, err := svc.PreviewCorrection(ctx, Correction{SessionID: 1, Litres: "128", Reason: "update boundary"})
+	if err != nil || nextImpact.NextPreviousSalesML == nil || *nextImpact.NextPreviousSalesML != 6000 || *nextImpact.NextCorrectedSalesML != 1000 {
+		t.Fatalf("next session net correction: %+v %v", nextImpact, err)
 	}
 }

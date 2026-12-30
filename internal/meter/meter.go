@@ -24,11 +24,28 @@ type Reading struct {
 type CheckIn struct {
 	Readings []Reading `json:"readings"`
 }
+type ProductPrice struct {
+	ProductID int64  `json:"product_id"`
+	Price     string `json:"price"`
+}
 type CheckOut struct {
-	Readings []Reading `json:"readings"`
+	Readings     []Reading      `json:"readings"`
+	Tests        []Reading      `json:"tests,omitempty"`
+	Prices       []ProductPrice `json:"prices,omitempty"`
+	PreviewToken string         `json:"preview_token,omitempty"`
 }
 type Result struct {
 	AttendanceID int64 `json:"attendance_id"`
+}
+
+// OpeningMismatchError identifies the nozzle without revealing its confirmed reading.
+type OpeningMismatchError struct {
+	NozzleID   int64
+	Identifier string
+}
+
+func (e *OpeningMismatchError) Error() string {
+	return fmt.Sprintf("Nozzle %s: opening reading does not match. Check the reading or contact a manager.", e.Identifier)
 }
 
 // ParseLitres converts an unsigned decimal to integer millilitres without floating point.
@@ -176,7 +193,7 @@ func (s Service) CheckIn(ctx context.Context, user int64, key string, in CheckIn
 			return Result{}, fmt.Errorf("nozzle %s is occupied", identifier)
 		}
 		if vals[n.id] != current {
-			return Result{}, fmt.Errorf("nozzle %s: opening reading does not match the confirmed reading", identifier)
+			return Result{}, &OpeningMismatchError{NozzleID: n.id, Identifier: identifier}
 		}
 		ns = append(ns, n)
 	}
@@ -210,106 +227,6 @@ func (s Service) CheckIn(ctx context.Context, user int64, key string, in CheckIn
 	}
 
 	if e = finish(ctx, tx, user, key, "check-in", hash, res); e != nil {
-		return Result{}, e
-	}
-	return res, nil
-}
-func (s Service) CheckOut(ctx context.Context, user int64, key string, in CheckOut) (Result, error) {
-	rs, vals, e := normalized(in.Readings)
-	if e != nil {
-		return Result{}, e
-	}
-	in.Readings = rs
-	tx, old, hash, e := begin(ctx, s.DB, user, key, "check-out", in)
-	if e != nil {
-		return Result{}, e
-	}
-	if old != nil {
-		var saved Result
-		if json.Unmarshal(old, &saved) != nil {
-			return Result{}, errors.New("invalid saved response")
-		}
-		return saved, nil
-	}
-	defer tx.Rollback(ctx)
-	var res Result
-	e = tx.QueryRow(ctx, "SELECT id FROM attendance_sessions WHERE user_id=$1 AND check_out_at IS NULL FOR UPDATE", user).Scan(&res.AttendanceID)
-	if errors.Is(e, pgx.ErrNoRows) {
-		return Result{}, errors.New("no active attendance session")
-	}
-	if e != nil {
-		return Result{}, e
-	}
-	// Lock nozzles first, in the same order as check-in and corrections, before locking their sessions.
-	locked, e := tx.Query(ctx, "SELECT n.id FROM nozzles n JOIN nozzle_sessions ns ON ns.nozzle_id=n.id WHERE ns.attendance_id=$1 AND ns.closed_at IS NULL ORDER BY n.id FOR UPDATE OF n", res.AttendanceID)
-	if e != nil {
-		return Result{}, e
-	}
-	for locked.Next() {
-		var id int64
-		if e = locked.Scan(&id); e != nil {
-			locked.Close()
-			return Result{}, e
-		}
-	}
-	e = locked.Err()
-	locked.Close()
-	if e != nil {
-		return Result{}, e
-	}
-	rows, e := tx.Query(ctx, "SELECT ns.nozzle_id,ns.effective_opening_ml,n.identifier FROM nozzle_sessions ns JOIN nozzles n ON n.id=ns.nozzle_id WHERE ns.attendance_id=$1 AND ns.closed_at IS NULL ORDER BY ns.nozzle_id FOR UPDATE OF n,ns", res.AttendanceID)
-	if e != nil {
-		return Result{}, e
-	}
-	type item struct {
-		id, opening int64
-		name        string
-	}
-	var items []item
-	for rows.Next() {
-		var x item
-		if e = rows.Scan(&x.id, &x.opening, &x.name); e != nil {
-			rows.Close()
-			return Result{}, e
-		}
-		items = append(items, x)
-	}
-	e = rows.Err()
-	rows.Close()
-	if e != nil {
-		return Result{}, e
-	}
-	if len(items) != len(rs) {
-		return Result{}, errors.New("a closing reading is required for every assigned nozzle")
-	}
-	for _, x := range items {
-		v, ok := vals[x.id]
-		if !ok {
-			return Result{}, fmt.Errorf("closing reading missing for nozzle %s", x.name)
-		}
-		if v < x.opening {
-			return Result{}, fmt.Errorf("nozzle %s: closing reading cannot be less than opening reading", x.name)
-		}
-	}
-	var checkedOutAt time.Time
-	if e = tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&checkedOutAt); e != nil {
-		return Result{}, e
-	}
-	for _, x := range items {
-		_, e = tx.Exec(ctx, "UPDATE nozzle_sessions SET submitted_closing_ml=$1,effective_closing_ml=$1,closed_at=$4 WHERE attendance_id=$2 AND nozzle_id=$3", vals[x.id], res.AttendanceID, x.id, checkedOutAt)
-		if e != nil {
-			return Result{}, e
-		}
-		_, e = tx.Exec(ctx, "UPDATE nozzles SET current_ml=$1 WHERE id=$2", vals[x.id], x.id)
-		if e != nil {
-			return Result{}, e
-		}
-	}
-	_, e = tx.Exec(ctx, "UPDATE attendance_sessions SET check_out_at=$2, requires_review=((check_in_at AT TIME ZONE 'Asia/Kolkata')::date < ($2::timestamptz AT TIME ZONE 'Asia/Kolkata')::date) WHERE id=$1", res.AttendanceID, checkedOutAt)
-	if e != nil {
-		return Result{}, e
-	}
-	if e = finish(ctx, tx, user, key, "check-out", hash, res); e != nil {
 		return Result{}, e
 	}
 	return res, nil
