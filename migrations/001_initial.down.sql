@@ -1,0 +1,1 @@
+DROP TABLE idempotency_keys, settings, audit_logs, notifications, meter_events, meter_corrections, nozzle_sessions, attendance_sessions, arrivals, shift_assignments, shifts, nozzles, products, sessions, users;

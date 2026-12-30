@@ -1,0 +1,212 @@
+package httpapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"golang.org/x/crypto/bcrypt"
+	"pumpflow/internal/auth"
+	"pumpflow/internal/meter"
+)
+
+type testSession struct {
+	cookies []*http.Cookie
+	csrf    string
+}
+
+func TestStaffCannotSeeMeterReadings(t *testing.T) {
+	url := os.Getenv("TEST_DATABASE_URL")
+	if url == "" {
+		t.Skip("set TEST_DATABASE_URL to run PostgreSQL integration tests")
+	}
+	ctx := context.Background()
+	base, err := pgxpool.New(ctx, url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := fmt.Sprintf("pumpflow_visibility_test_%d", time.Now().UnixNano())
+	if _, err = base.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		base.Close()
+		t.Fatal(err)
+	}
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close(); base.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); base.Close() })
+	migration, err := os.ReadFile(filepath.Join("..", "..", "migrations", "001_initial.up.sql"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(ctx, string(migration)); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte("test-password-123"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(ctx, `INSERT INTO users(username,password_hash,name,role) VALUES ('worker',$1,'Worker','staff'),('admin',$1,'Admin','admin'),('trainee',$1,'Trainee','staff')`, string(hash))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(ctx, `
+ INSERT INTO products(name) VALUES ('Petrol');
+ INSERT INTO nozzles(identifier,name,product_id,initial_ml,current_ml) VALUES
+ ('N1','Available nozzle',1,123456,123456),('N2','Staff nozzle',1,100000,111222),('N3','Admin nozzle',1,50000,50000);
+ INSERT INTO attendance_sessions(user_id,check_in_at,check_out_at) VALUES (1,now()-interval '2 hours',now()-interval '1 hour');
+ INSERT INTO attendance_sessions(user_id,check_in_at) VALUES (1,now()-interval '30 minutes'),(2,now()-interval '30 minutes');
+ INSERT INTO nozzle_sessions(attendance_id,nozzle_id,product_id,submitted_opening_ml,effective_opening_ml,submitted_closing_ml,effective_closing_ml,opened_at,closed_at) VALUES (1,2,1,100000,100000,111222,111222,now()-interval '2 hours',now()-interval '1 hour');
+ INSERT INTO nozzle_sessions(attendance_id,nozzle_id,product_id,submitted_opening_ml,effective_opening_ml,opened_at) VALUES (2,2,1,111222,111222,now()-interval '30 minutes'),(3,3,1,50000,50000,now()-interval '30 minutes');
+ INSERT INTO notifications(user_id,message) VALUES (1,'An administrator corrected the opening reading for nozzle N2. Your effective opening reading is now 111.222 L.');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := (&API{DB: db, Auth: &auth.Service{DB: db}, Meter: meter.Service{DB: db}}).Routes()
+	login := func(username string) testSession {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(fmt.Sprintf(`{"username":%q,"password":"test-password-123"}`, username)))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("login %s: %d %s", username, rec.Code, rec.Body.String())
+		}
+		session := testSession{cookies: rec.Result().Cookies()}
+		for _, cookie := range session.cookies {
+			if cookie.Name == "pumpflow_csrf" {
+				session.csrf = cookie.Value
+			}
+		}
+		if session.csrf == "" {
+			t.Fatal("missing CSRF cookie")
+		}
+		return session
+	}
+	call := func(session testSession, method, path, body, key string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", session.csrf)
+		if key != "" {
+			req.Header.Set("Idempotency-Key", key)
+		}
+		for _, cookie := range session.cookies {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, req)
+		return rec
+	}
+	staff := login("worker")
+	admin := login("admin")
+	trainee := login("trainee")
+
+	staffNozzles := call(staff, http.MethodGet, "/api/nozzles", "", "")
+	if staffNozzles.Code != http.StatusOK {
+		t.Fatalf("staff nozzles: %d %s", staffNozzles.Code, staffNozzles.Body.String())
+	}
+	var staffItems []map[string]any
+	if err = json.Unmarshal(staffNozzles.Body.Bytes(), &staffItems); err != nil {
+		t.Fatal(err)
+	}
+	if len(staffItems) != 3 {
+		t.Fatalf("nozzle count %d", len(staffItems))
+	}
+	for _, item := range staffItems {
+		if _, ok := item["current_ml"]; ok {
+			t.Fatalf("staff nozzle response exposes reading: %v", item)
+		}
+	}
+	adminNozzles := call(admin, http.MethodGet, "/api/nozzles", "", "")
+	var adminItems []map[string]any
+	if adminNozzles.Code != http.StatusOK || json.Unmarshal(adminNozzles.Body.Bytes(), &adminItems) != nil || len(adminItems) != 3 || adminItems[0]["current_ml"] != float64(123456) {
+		t.Fatalf("admin nozzle readings unavailable: %d %s", adminNozzles.Code, adminNozzles.Body.String())
+	}
+
+	staffCurrent := call(staff, http.MethodGet, "/api/attendance/current", "", "")
+	var current struct {
+		Nozzles []map[string]any `json:"nozzles"`
+	}
+	if staffCurrent.Code != http.StatusOK || json.Unmarshal(staffCurrent.Body.Bytes(), &current) != nil || len(current.Nozzles) != 1 {
+		t.Fatalf("staff current: %d %s", staffCurrent.Code, staffCurrent.Body.String())
+	}
+	if _, ok := current.Nozzles[0]["effective_opening_ml"]; ok {
+		t.Fatalf("staff current exposes opening reading: %v", current.Nozzles[0])
+	}
+	if current.Nozzles[0]["identifier"] != "N2" {
+		t.Fatalf("assigned nozzle missing: %v", current.Nozzles[0])
+	}
+	adminCurrent := call(admin, http.MethodGet, "/api/attendance/current", "", "")
+	if adminCurrent.Code != http.StatusOK || json.Unmarshal(adminCurrent.Body.Bytes(), &current) != nil || len(current.Nozzles) != 1 || current.Nozzles[0]["effective_opening_ml"] != float64(50000) {
+		t.Fatalf("admin current opening unavailable: %d %s", adminCurrent.Code, adminCurrent.Body.String())
+	}
+	for _, path := range []string{"/api/history", "/api/history.csv", "/api/nozzles/2/history", "/api/reports/readings.csv"} {
+		rec := call(staff, http.MethodGet, path, "", "")
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("staff access to %s: %d", path, rec.Code)
+		}
+	}
+	for _, path := range []string{"/api/history?user_id=1", "/api/history.csv?user_id=1"} {
+		rec := call(admin, http.MethodGet, path, "", "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("admin access to %s: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+	legacy := call(staff, http.MethodGet, "/api/notifications", "", "")
+	if legacy.Code != http.StatusOK || strings.Contains(legacy.Body.String(), "111.222") || !strings.Contains(legacy.Body.String(), "N2") {
+		t.Fatalf("legacy notification not safely redacted: %d %s", legacy.Code, legacy.Body.String())
+	}
+
+	wrong := call(trainee, http.MethodPost, "/api/attendance/check-in", `{"readings":[{"nozzle_id":1,"litres":"123.455"}]}`, "incorrect-opening")
+	if wrong.Code != http.StatusBadRequest || !strings.Contains(wrong.Body.String(), "N1") || strings.Contains(wrong.Body.String(), "123.456") || strings.Contains(wrong.Body.String(), "123456") {
+		t.Fatalf("opening validation leaked reading: %d %s", wrong.Code, wrong.Body.String())
+	}
+	checkin := call(trainee, http.MethodPost, "/api/attendance/check-in", `{"readings":[{"nozzle_id":1,"litres":"123.456"}]}`, "valid-opening")
+	if checkin.Code != http.StatusOK {
+		t.Fatalf("check-in: %d %s", checkin.Code, checkin.Body.String())
+	}
+	checkout := call(trainee, http.MethodPost, "/api/attendance/check-out", `{"readings":[{"nozzle_id":1,"litres":"124.000"}]}`, "valid-checkout")
+	if checkout.Code != http.StatusOK {
+		t.Fatalf("checkout: %d %s", checkout.Code, checkout.Body.String())
+	}
+
+	correction := meter.Correction{SessionID: 1, Litres: "110.222", Reason: "test correction", ConfirmNext: true}
+	preview, err := (meter.Service{DB: db}).PreviewCorrection(ctx, correction)
+	if err != nil || !preview.NextIsActive {
+		t.Fatalf("correction preview: %+v %v", preview, err)
+	}
+	correction.PreviewToken = preview.PreviewToken
+	if _, err = (meter.Service{DB: db}).Correct(ctx, 2, "correction-test", correction); err != nil {
+		t.Fatal(err)
+	}
+	notices := call(staff, http.MethodGet, "/api/notifications", "", "")
+	if notices.Code != http.StatusOK || strings.Contains(notices.Body.String(), "110.222") || strings.Contains(notices.Body.String(), "111.222") || !strings.Contains(notices.Body.String(), "N2") {
+		t.Fatalf("correction notification leaked a reading: %d %s", notices.Code, notices.Body.String())
+	}
+	var stored string
+	if err = db.QueryRow(ctx, "SELECT message FROM notifications WHERE user_id=1 ORDER BY id DESC LIMIT 1").Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(stored, "110.222") {
+		t.Fatalf("new notification stores a meter value: %q", stored)
+	}
+	adminNozzles = call(admin, http.MethodGet, "/api/nozzles", "", "")
+	if adminNozzles.Code != http.StatusOK || json.Unmarshal(adminNozzles.Body.Bytes(), &adminItems) != nil || adminItems[1]["current_ml"] != float64(110222) {
+		t.Fatalf("admin corrected reading unavailable: %d %s", adminNozzles.Code, adminNozzles.Body.String())
+	}
+}

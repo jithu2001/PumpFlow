@@ -1,0 +1,8 @@
+.env
+node_modules/
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+/pumpflow
+*.log
+web/*.tsbuildinfo
