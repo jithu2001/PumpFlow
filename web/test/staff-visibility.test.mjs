@@ -15,10 +15,15 @@ let WorkHoursPage
 let NozzleCorrection
 let ApiError
 let NotificationBar
+let PasswordField
+let ChangePasswordForm
+let SimpleForm
+let EditStaff
+let ProfileButton
 
 before(async () => {
   server = await createServer({ server: { middlewareMode: true }, appType: 'custom', logLevel: 'error' })
-  ;({ NozzleRow, ReadingForm, OverviewStatsCards, navigationForRole, WorkHoursFilters, WorkHoursPage, NozzleCorrection, ApiError, NotificationBar } = await server.ssrLoadModule('/src/main.tsx'))
+  ;({ NozzleRow, ReadingForm, OverviewStatsCards, navigationForRole, WorkHoursFilters, WorkHoursPage, NozzleCorrection, ApiError, NotificationBar, PasswordField, ChangePasswordForm, SimpleForm, EditStaff, ProfileButton } = await server.ssrLoadModule('/src/main.tsx'))
 })
 
 after(async () => { if (server) await server.close() })
@@ -274,4 +279,65 @@ test('admin notification bar shows empty state and caps large badge counts', asy
  await act(async()=>{view.root.findByProps({'aria-label':'Close notifications'}).props.onClick()})
  assert.equal(view.root.findByProps({'aria-label':'Notifications, 123 unread'}).props['aria-expanded'],false)
  view.unmount()
+})
+
+test('both roles use the bottom profile button for their account', () => {
+ for (const admin of [false,true]) {
+  assert.equal(navigationForRole(admin).some(([id])=>id==='account'),false)
+  let clicks=0
+  const view=TestRenderer.create(React.createElement(ProfileButton,{name:'Alex',admin,active:true,onClick:()=>{clicks++}}))
+  const button=view.root.findByType('button')
+  assert.equal(button.props['aria-label'],'Open account for Alex');assert.equal(button.props['aria-current'],'page')
+  assert.match(JSON.stringify(view.toJSON()),admin?/Administrator/:/Staff member/)
+  button.props.onClick();assert.equal(clicks,1);view.unmount()
+ }
+})
+test('password visibility controls reveal and hide without changing the value', async () => {
+ let view
+ await act(async()=>{view=TestRenderer.create(React.createElement(PasswordField,{label:'Current password',name:'password',defaultValue:'example-password',autoComplete:'current-password'}))})
+ const input=()=>view.root.findByType('input')
+ assert.equal(input().props.type,'password');assert.equal(input().props.defaultValue,'example-password')
+ await act(async()=>{view.root.findByProps({'aria-label':'Show current password'}).props.onClick()})
+ assert.equal(input().props.type,'text');assert.equal(input().props.defaultValue,'example-password')
+ await act(async()=>{view.root.findByProps({'aria-label':'Hide current password'}).props.onClick()})
+ assert.equal(input().props.type,'password');view.unmount()
+})
+test('staff create and edit password fields include show controls', () => {
+ const create=render(SimpleForm,{fields:[['password','Temporary password (12+ characters)','password']],submit:()=>{},busy:false})
+ const edit=render(EditStaff,{staff:{id:1,name:'Worker',username:'worker',enabled:true},submit:()=>{},busy:false})
+ assert.match(create,/type="password"/);assert.match(create,/Show temporary password/)
+ assert.match(edit,/type="password"/);assert.match(edit,/Show new password/)
+})
+test('password update checks confirmation, submits once, and hides cleared fields on success', async () => {
+ const previous=globalThis.FormData,calls=[];let input={current_password:'old-password-123',new_password:'new-password-123',confirm_password:'different-password-123'},view
+ globalThis.FormData=class {get(key){return input[key]}}
+ try {
+  await act(async()=>{view=TestRenderer.create(React.createElement(ChangePasswordForm,{submit:async values=>calls.push(values)}))})
+  const root=view.root
+  assert.equal(root.findAllByType('input').length,3);assert.ok(root.findAllByType('input').every(item=>item.props.type==='password'))
+  await act(async()=>{await root.findByType('form').props.onSubmit({preventDefault(){},currentTarget:{}})})
+  assert.equal(calls.length,0);assert.match(JSON.stringify(view.toJSON()),/New passwords do not match/)
+  input={...input,confirm_password:'new-password-123'}
+  await act(async()=>{root.findByProps({'aria-label':'Show new password'}).props.onClick()})
+  assert.equal(root.findByProps({'aria-label':'New password'}).props.type,'text')
+  await act(async()=>{await root.findByType('form').props.onSubmit({preventDefault(){},currentTarget:{}})})
+  assert.equal(calls.length,1);assert.deepEqual(calls[0],input);assert.match(JSON.stringify(view.toJSON()),/Password updated/)
+  assert.ok(root.findAllByType('input').every(item=>item.props.type==='password'))
+ } finally {if(view)view.unmount();globalThis.FormData=previous}
+})
+
+test('password updates prevent duplicate concurrent submissions and allow retry after an error', async () => {
+ const previous=globalThis.FormData;let view,calls=0,rejectRequest
+ globalThis.FormData=class {get(key){return {current_password:'old-password-123',new_password:'new-password-123',confirm_password:'new-password-123'}[key]}}
+ try {
+  await act(async()=>{view=TestRenderer.create(React.createElement(ChangePasswordForm,{submit:()=>{calls++;return new Promise((_,reject)=>{rejectRequest=reject})}}))})
+  const event={preventDefault(){},currentTarget:{}}
+  await act(async()=>{view.root.findByType('form').props.onSubmit(event);view.root.findByType('form').props.onSubmit(event)})
+  assert.equal(calls,1)
+  await act(async()=>{rejectRequest(new Error('Current password is incorrect'));await Promise.resolve()})
+  assert.match(JSON.stringify(view.toJSON()),/Current password is incorrect/)
+  await act(async()=>{view.root.findByType('form').props.onSubmit(event)})
+  assert.equal(calls,2)
+  await act(async()=>{rejectRequest(new Error('Try again'));await Promise.resolve()})
+ } finally {if(view)view.unmount();globalThis.FormData=previous}
 })

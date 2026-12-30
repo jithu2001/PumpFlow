@@ -89,6 +89,7 @@ func (a *API) Routes() http.Handler {
 	})
 	m.HandleFunc("POST /api/auth/login", a.login)
 	m.HandleFunc("GET /api/auth/me", a.protected(false, func(w http.ResponseWriter, r *http.Request, u auth.User) { respond(w, 200, u) }))
+	m.HandleFunc("POST /api/auth/change-password", a.protected(false, a.changePassword))
 	m.HandleFunc("POST /api/auth/logout", a.protected(false, func(w http.ResponseWriter, r *http.Request, u auth.User) {
 		a.Auth.Logout(r.Context(), w, r)
 		respond(w, 200, map[string]bool{"ok": true})

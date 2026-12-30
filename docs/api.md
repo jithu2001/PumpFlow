@@ -2,7 +2,7 @@
 
 All `/api` requests use JSON. Mutating authenticated requests require `X-CSRF-Token` from the `pumpflow_csrf` cookie. Check-in, checkout, correction confirmation, and meter events also require a unique `Idempotency-Key` (8–128 characters). The session cookie is HttpOnly and expires after 12 hours. Admin endpoints reject staff sessions.
 
-- `GET /api/health`; `POST /api/auth/login`; `GET /api/auth/me`; `POST /api/auth/logout`
+- `GET /api/health`; `POST /api/auth/login`; `GET /api/auth/me`; `POST /api/auth/change-password`; `POST /api/auth/logout`
 - `GET /api/nozzles`, `GET /api/shifts`, `GET /api/assignments`; admin product, nozzle, staff and shift create/update endpoints, assignment creation/cancellation, date-filtered calendar queries, and nozzle history
 - `GET /api/attendance/current`; `POST /api/attendance/check-in`; `POST /api/attendance/opening-review`; `POST /api/attendance/check-out/preview`; `POST /api/attendance/check-out`; admin `GET /api/attendance/review` and `POST /api/attendance/{id}/review`
 - Admin `GET /api/history` and `GET /api/history.csv` (with optional `user_id`); `GET /api/notifications`
@@ -17,3 +17,5 @@ Checkout accepts optional `tests: [{nozzle_id, litres}]` and `prices: [{product_
 When check-in encounters an opening mismatch, it returns `code: opening_mismatch` and the nozzle ID without disclosing the confirmed reading. The worker may explicitly request verification with `POST /api/attendance/opening-review` and `{nozzle_id, litres}`. This notifies enabled administrators and records an audit entry; it does not alter readings or sales. Administrators can preview and confirm a correction to the previous completed session, updating its employee’s sales and the shared boundary as applicable.
 
 Admin notification summaries contain an exact unread count and up to 100 items, prioritizing unread notifications. Mark-read actions affect only the signed-in administrator’s notifications.
+
+Both roles can change their own password with `POST /api/auth/change-password` using `current_password`, `new_password`, and `confirm_password`. The current password is verified and the new password must be 12–72 bytes. A successful change preserves the current session and revokes other sessions for that account.
