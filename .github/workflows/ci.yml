@@ -1,0 +1,75 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pumpflow_test
+          POSTGRES_PASSWORD: test-only-password
+          POSTGRES_DB: pumpflow_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U pumpflow_test -d pumpflow_test"
+          --health-interval 10s --health-timeout 5s --health-retries 5
+    env:
+      TEST_DATABASE_URL: postgres://pumpflow_test:test-only-password@127.0.0.1:5432/pumpflow_test?sslmode=disable
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install frontend dependencies
+        working-directory: web
+        run: npm ci
+      - name: Test frontend
+        working-directory: web
+        run: npm test
+      - name: Build frontend
+        working-directory: web
+        run: npm run build
+      - name: Check production frontend dependencies
+        working-directory: web
+        run: npm audit --omit=dev --audit-level=moderate
+      - name: Vet Go code
+        run: go vet ./...
+      - name: Test Go and PostgreSQL integration with race detection
+        run: go test -race -count=1 ./...
+      - name: Build executable
+        run: go build -trimpath -o pumpflow ./cmd/pumpflow
+      - name: Browser workflow on disposable database
+        env:
+          DATABASE_URL: postgres://pumpflow_test:test-only-password@127.0.0.1:5432/pumpflow_test?sslmode=disable
+          PUMPFLOW_ADMIN_NAME: QA Administrator
+          PUMPFLOW_ADMIN_USERNAME: qa_admin
+          PUMPFLOW_ADMIN_PASSWORD: qa-password-for-tests-123
+          PUMPFLOW_E2E_URL: http://127.0.0.1:18765
+          PUMPFLOW_E2E_USER: qa_admin
+          PUMPFLOW_E2E_PASSWORD: qa-password-for-tests-123
+          PUMPFLOW_E2E_ALLOW_MUTATIONS: '1'
+        run: |
+          ./pumpflow migrate
+          ./pumpflow bootstrap-admin
+          COOKIE_SECURE=false LISTEN_ADDR=127.0.0.1:18765 ./pumpflow serve &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          curl --fail --silent --retry 30 --retry-connrefused --retry-delay 1 http://127.0.0.1:18765/api/health >/dev/null
+          cd web
+          npm run test:browser

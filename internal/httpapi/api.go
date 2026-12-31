@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -68,7 +69,11 @@ func (a *API) protected(admin bool, fn handler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		u, e := a.Auth.Authenticate(r.Context(), r)
 		if e != nil {
-			failure(w, 401, e.Error())
+			if errors.Is(e, auth.ErrAuthUnavailable) {
+				failure(w, 503, e.Error())
+			} else {
+				failure(w, 401, e.Error())
+			}
 			return
 		}
 		if admin && u.Role != "admin" {
@@ -81,7 +86,9 @@ func (a *API) protected(admin bool, fn handler) http.HandlerFunc {
 func (a *API) Routes() http.Handler {
 	m := http.NewServeMux()
 	m.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
-		if e := a.DB.Ping(r.Context()); e != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if e := a.DB.Ping(ctx); e != nil {
 			failure(w, 503, "database unavailable")
 			return
 		}
@@ -91,7 +98,11 @@ func (a *API) Routes() http.Handler {
 	m.HandleFunc("GET /api/auth/me", a.protected(false, func(w http.ResponseWriter, r *http.Request, u auth.User) { respond(w, 200, u) }))
 	m.HandleFunc("POST /api/auth/change-password", a.protected(false, a.changePassword))
 	m.HandleFunc("POST /api/auth/logout", a.protected(false, func(w http.ResponseWriter, r *http.Request, u auth.User) {
-		a.Auth.Logout(r.Context(), w, r)
+		if err := a.Auth.Logout(r.Context(), w, r); err != nil {
+			slog.Error("logout failed", "error", err)
+			failure(w, 503, "Sign out could not be completed. Please try again.")
+			return
+		}
 		respond(w, 200, map[string]bool{"ok": true})
 	}))
 	m.HandleFunc("GET /api/shifts", a.protected(false, a.shiftList))
@@ -154,7 +165,16 @@ func (a *API) login(w http.ResponseWriter, r *http.Request) {
 	ip := auth.ClientIP(r, a.Auth.TrustedProxies)
 	u, e := a.Auth.Login(r.Context(), w, ip, v.Username, v.Password)
 	if e != nil {
-		failure(w, 401, e.Error())
+		switch {
+		case errors.Is(e, auth.ErrInvalidCredentials):
+			failure(w, 401, e.Error())
+		case errors.Is(e, auth.ErrLoginRateLimit):
+			w.Header().Set("Retry-After", "900")
+			failure(w, 429, e.Error())
+		default:
+			slog.Error("login failed", "error", e)
+			failure(w, 503, "Sign-in is temporarily unavailable. Please try again.")
+		}
 		return
 	}
 	respond(w, 200, u)

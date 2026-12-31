@@ -48,7 +48,7 @@ func TestMigrateConcurrentAndChecksum(t *testing.T) {
 		}
 	}
 	var count int
-	if e = db.QueryRow(ctx, "SELECT count(*) FROM schema_migrations").Scan(&count); e != nil || count != 2 {
+	if e = db.QueryRow(ctx, "SELECT count(*) FROM schema_migrations").Scan(&count); e != nil || count != 3 {
 		t.Fatalf("migration count %d: %v", count, e)
 	}
 	if e = Verify(ctx, db); e != nil {

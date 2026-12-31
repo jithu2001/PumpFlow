@@ -57,6 +57,13 @@ func TestAuthenticationAndAuthorization(t *testing.T) {
 	if _, migrationErr = db.Exec(ctx, string(extra)); migrationErr != nil {
 		t.Fatal(migrationErr)
 	}
+	rateMigration, rateErr := os.ReadFile(filepath.Join("..", "..", "migrations", "003_persistent_auth_limits.up.sql"))
+	if rateErr != nil {
+		t.Fatal(rateErr)
+	}
+	if _, rateErr = db.Exec(ctx, string(rateMigration)); rateErr != nil {
+		t.Fatal(rateErr)
+	}
 	password, _ := bcrypt.GenerateFromPassword([]byte("correct-horse-battery"), bcrypt.MinCost)
 	_, e = db.Exec(ctx, "INSERT INTO users(username,password_hash,name,role) VALUES('worker',$1,'Worker','staff')", string(password))
 	if e != nil {

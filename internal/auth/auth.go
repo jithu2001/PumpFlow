@@ -7,11 +7,10 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -29,8 +28,6 @@ type Service struct {
 	DB             *pgxpool.Pool
 	Secure         bool
 	TrustedProxies []*net.IPNet
-	mu             sync.Mutex
-	attempts       map[string][]time.Time
 }
 
 func random() (string, error) {
@@ -41,53 +38,17 @@ func random() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 func hash(s string) []byte { v := sha256.Sum256([]byte(s)); return v[:] }
-func (s *Service) allowed(ip, username string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.attempts == nil {
-		s.attempts = map[string][]time.Time{}
-	}
-	now := time.Now()
-	for key, values := range s.attempts {
-		if len(values) == 0 || now.Sub(values[len(values)-1]) > 15*time.Minute {
-			delete(s.attempts, key)
-		}
-	}
-	keys := []string{"ip:" + ip, "user:" + strings.ToLower(username)}
-	if len(s.attempts) >= 9998 {
-		for _, key := range keys {
-			if _, exists := s.attempts[key]; !exists {
-				return false
-			}
-		}
-	}
-	limits := []int{10, 20}
-	for i, key := range keys {
-		values := s.attempts[key]
-		valid := values[:0]
-		for _, at := range values {
-			if now.Sub(at) < 15*time.Minute {
-				valid = append(valid, at)
-			}
-		}
-		s.attempts[key] = valid
-		if len(valid) >= limits[i] {
-			return false
-		}
-	}
-	for _, key := range keys {
-		s.attempts[key] = append(s.attempts[key], now)
-	}
-	return true
-}
-
 func (s *Service) Login(ctx context.Context, w http.ResponseWriter, ip, username, password string) (User, error) {
 	var u User
 	if len(username) > 100 || len(password) > 72 {
-		return u, errors.New("invalid credentials")
+		return u, ErrInvalidCredentials
 	}
-	if !s.allowed(ip, username) {
-		return u, errors.New("too many login attempts; try again later")
+	ticket, allowed, e := s.reserveAttempt(ctx, "login", ip, username)
+	if e != nil {
+		return u, e
+	}
+	if !allowed {
+		return u, ErrLoginRateLimit
 	}
 	tx, e := s.DB.Begin(ctx)
 	if e != nil {
@@ -102,13 +63,13 @@ func (s *Service) Login(ctx context.Context, w http.ResponseWriter, ip, username
 	e = tx.QueryRow(ctx, `SELECT id,username,name,role,password_hash,enabled FROM users WHERE username=$1 FOR UPDATE`, username).Scan(&account.ID, &account.Username, &account.Name, &account.Role, &account.PasswordHash, &account.Enabled)
 	if errors.Is(e, pgx.ErrNoRows) {
 		bcrypt.CompareHashAndPassword([]byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"), []byte(password))
-		return User{}, errors.New("invalid credentials")
+		return User{}, ErrInvalidCredentials
 	}
 	if e != nil {
 		return User{}, e
 	}
 	if bcrypt.CompareHashAndPassword([]byte(account.PasswordHash), []byte(password)) != nil || !account.Enabled {
-		return User{}, errors.New("invalid credentials")
+		return User{}, ErrInvalidCredentials
 	}
 	u = User{ID: account.ID, Username: account.Username, Name: account.Name, Role: account.Role}
 	token, e := random()
@@ -126,19 +87,17 @@ func (s *Service) Login(ctx context.Context, w http.ResponseWriter, ip, username
 	if e = tx.Commit(ctx); e != nil {
 		return User{}, e
 	}
-	s.clearAttempts(ip, username)
+	if err := s.releaseAttempt(ctx, ticket); err != nil {
+		slog.Warn("could not release successful login rate limit", "error", err)
+	}
 	http.SetCookie(w, &http.Cookie{Name: "pumpflow_session", Value: token, Path: "/", MaxAge: 43200, HttpOnly: true, Secure: s.Secure, SameSite: http.SameSiteStrictMode})
 	http.SetCookie(w, &http.Cookie{Name: "pumpflow_csrf", Value: csrf, Path: "/", MaxAge: 43200, Secure: s.Secure, SameSite: http.SameSiteStrictMode})
 	return u, nil
 }
 
-// clearAttempts clears only the rate-limit keys used by a successful operation.
-func (s *Service) clearAttempts(ip, username string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.attempts, "ip:"+ip)
-	delete(s.attempts, "user:"+strings.ToLower(username))
-}
+var ErrAuthUnavailable = errors.New("authentication is temporarily unavailable")
+var ErrInvalidCredentials = errors.New("invalid credentials")
+var ErrLoginRateLimit = errors.New("too many login attempts; try again later")
 
 var ErrCurrentPassword = errors.New("current password is incorrect")
 var ErrPasswordRateLimit = errors.New("too many attempts; try again later")
@@ -150,9 +109,11 @@ func (s *Service) ChangePassword(ctx context.Context, user User, token, currentP
 	if err := ValidatePassword(newPassword); err != nil {
 		return err
 	}
-	rateName := "password-change:" + user.Username
-	rateIP := "password-change:" + ip
-	if !s.allowed(rateIP, rateName) {
+	ticket, allowed, err := s.reserveAttempt(ctx, "password-change", ip, user.Username)
+	if err != nil {
+		return err
+	}
+	if !allowed {
 		return ErrPasswordRateLimit
 	}
 	tx, err := s.DB.Begin(ctx)
@@ -196,7 +157,9 @@ func (s *Service) ChangePassword(ctx context.Context, user User, token, currentP
 	if err = tx.Commit(ctx); err != nil {
 		return err
 	}
-	s.clearAttempts(rateIP, rateName)
+	if err := s.releaseAttempt(ctx, ticket); err != nil {
+		slog.Warn("could not release successful password-change rate limit", "error", err)
+	}
 	return nil
 }
 func (s *Service) Authenticate(ctx context.Context, r *http.Request) (User, error) {
@@ -206,8 +169,12 @@ func (s *Service) Authenticate(ctx context.Context, r *http.Request) (User, erro
 		return u, errors.New("authentication required")
 	}
 	account, e := dbgen.New(s.DB).GetSessionUser(ctx, hash(c.Value))
-	if e != nil {
+	if errors.Is(e, pgx.ErrNoRows) {
 		return User{}, errors.New("authentication required")
+	}
+	if e != nil {
+		slog.Error("session lookup failed", "error", e)
+		return User{}, ErrAuthUnavailable
 	}
 	u = User{ID: account.ID, Username: account.Username, Name: account.Name, Role: account.Role}
 	if r.Method != "GET" && r.Method != "HEAD" {
@@ -217,19 +184,28 @@ func (s *Service) Authenticate(ctx context.Context, r *http.Request) (User, erro
 		}
 		ok, err := dbgen.New(s.DB).SessionCSRFMatches(ctx, dbgen.SessionCSRFMatchesParams{TokenHash: hash(c.Value), CsrfHash: hash(csrf)})
 		e = err
-		if e != nil || !ok {
+		if e != nil {
+			slog.Error("session CSRF lookup failed", "error", e)
+			return User{}, ErrAuthUnavailable
+		}
+		if !ok {
 			return User{}, errors.New("invalid CSRF token")
 		}
 	}
 	return u, nil
 }
-func (s *Service) Logout(ctx context.Context, w http.ResponseWriter, r *http.Request) {
-	if c, e := r.Cookie("pumpflow_session"); e == nil {
-		dbgen.New(s.DB).DeleteSession(ctx, hash(c.Value))
+func (s *Service) Logout(ctx context.Context, w http.ResponseWriter, r *http.Request) error {
+	c, err := r.Cookie("pumpflow_session")
+	if err != nil {
+		return err
+	}
+	if err = dbgen.New(s.DB).DeleteSession(ctx, hash(c.Value)); err != nil {
+		return err
 	}
 	for _, name := range []string{"pumpflow_session", "pumpflow_csrf"} {
 		http.SetCookie(w, &http.Cookie{Name: name, Value: "", Path: "/", MaxAge: -1, HttpOnly: name == "pumpflow_session", Secure: s.Secure, SameSite: http.SameSiteStrictMode})
 	}
+	return nil
 }
 func ValidatePassword(s string) error {
 	if len(s) < 12 || len(s) > 72 || strings.TrimSpace(s) == "" {

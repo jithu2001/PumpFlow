@@ -1,6 +1,9 @@
 package httpapi
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -26,6 +29,13 @@ func (a *API) requestOpeningReview(w http.ResponseWriter, r *http.Request, u aut
 		failure(w, 400, "enter a valid nozzle and opening reading")
 		return
 	}
+	key := r.Header.Get("Idempotency-Key")
+	if len(key) < 8 || len(key) > 128 {
+		failure(w, 400, "an idempotency key of 8 to 128 characters is required")
+		return
+	}
+	payload, _ := json.Marshal(struct{ NozzleID, Reading int64 }{input.NozzleID, reading})
+	digest := sha256.Sum256(payload)
 	ctx := r.Context()
 	tx, err := a.DB.Begin(ctx)
 	if err != nil {
@@ -33,6 +43,33 @@ func (a *API) requestOpeningReview(w http.ResponseWriter, r *http.Request, u aut
 		return
 	}
 	defer tx.Rollback(ctx)
+	var enabled bool
+	err = tx.QueryRow(ctx, `SELECT enabled FROM users WHERE id=$1 FOR NO KEY UPDATE`, u.ID).Scan(&enabled)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !enabled) {
+		failure(w, 401, "account unavailable")
+		return
+	}
+	if err != nil {
+		slog.Error("opening review account lookup failed", "error", err)
+		failure(w, 500, "database request failed")
+		return
+	}
+	var previousOperation string
+	var previousHash []byte
+	err = tx.QueryRow(ctx, `SELECT operation,request_hash FROM idempotency_keys WHERE user_id=$1 AND key=$2`, u.ID, key).Scan(&previousOperation, &previousHash)
+	if err == nil {
+		if previousOperation != "opening-review" || !bytes.Equal(previousHash, digest[:]) {
+			failure(w, 400, "idempotency key already used for a different request")
+			return
+		}
+		respond(w, 200, map[string]bool{"ok": true})
+		return
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		slog.Error("opening review retry lookup failed", "error", err)
+		failure(w, 500, "database request failed")
+		return
+	}
 	var identifier string
 	var current int64
 	var available bool
@@ -66,6 +103,9 @@ func (a *API) requestOpeningReview(w http.ResponseWriter, r *http.Request, u aut
 		return
 	}
 	_, err = tx.Exec(ctx, `INSERT INTO audit_logs(actor_id,action,entity_type,entity_id,details) VALUES($1,'request_opening_review','nozzle',$2,jsonb_build_object('entered_opening_ml',$3::bigint))`, u.ID, input.NozzleID, reading)
+	if err == nil {
+		_, err = tx.Exec(ctx, `INSERT INTO idempotency_keys(user_id,key,operation,request_hash,response) VALUES($1,$2,'opening-review',$3,'{"ok":true}'::jsonb)`, u.ID, key, digest[:])
+	}
 	if err == nil {
 		err = tx.Commit(ctx)
 	}

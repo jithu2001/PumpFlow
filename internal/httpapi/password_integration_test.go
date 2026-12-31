@@ -51,6 +51,13 @@ func TestPasswordChangesForStaffAndAdmin(t *testing.T) {
 	if _, err = db.Exec(ctx, string(migration)); err != nil {
 		t.Fatal(err)
 	}
+	rateMigration, rateErr := os.ReadFile(filepath.Join("..", "..", "migrations", "003_persistent_auth_limits.up.sql"))
+	if rateErr != nil {
+		t.Fatal(rateErr)
+	}
+	if _, rateErr = db.Exec(ctx, string(rateMigration)); rateErr != nil {
+		t.Fatal(rateErr)
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte("initial-password-123"), bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
@@ -141,8 +148,19 @@ func TestPasswordChangesForStaffAndAdmin(t *testing.T) {
 			if _, status = login(tc.username, "initial-password-123"); status != 401 {
 				t.Fatalf("old password accepted: %d", status)
 			}
-			if _, status = login(tc.username, tc.newPassword); status != 200 {
-				t.Fatalf("new password rejected: %d", status)
+			newSession, newStatus := login(tc.username, tc.newPassword)
+			if newStatus != 200 {
+				t.Fatalf("new password rejected: %d", newStatus)
+			}
+			logout := call(newSession, http.MethodPost, "/api/auth/logout", nil, true)
+			if logout.Code != 200 {
+				t.Fatalf("logout failed: %d", logout.Code)
+			}
+			if w := call(newSession, http.MethodGet, "/api/auth/me", nil, false); w.Code != 401 {
+				t.Fatalf("logged-out session still works: %d", w.Code)
+			}
+			if w := call(tc.current, http.MethodGet, "/api/auth/me", nil, false); w.Code != 200 {
+				t.Fatalf("logout affected another session: %d", w.Code)
 			}
 			var stored string
 			if err = db.QueryRow(ctx, `SELECT password_hash FROM users WHERE username=$1`, tc.username).Scan(&stored); err != nil || bcrypt.CompareHashAndPassword([]byte(stored), []byte(tc.newPassword)) != nil {
@@ -230,5 +248,28 @@ func TestPasswordChangesForStaffAndAdmin(t *testing.T) {
 	}
 	if _, status = login("blocked", "replacement-password-123"); status != 200 {
 		t.Fatalf("new password rejected after a concurrent update: %d", status)
+	}
+	// Limits survive replacement of the in-memory API/service instance.
+	if _, err = db.Exec(ctx, `INSERT INTO users(username,name,password_hash,role) VALUES('limited','Limited',$1,'staff')`, string(hash)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		if _, status = login("limited", "incorrect-password"); status != 401 {
+			t.Fatalf("failed login %d: %d", i, status)
+		}
+	}
+	api = (&API{DB: db, Auth: &auth.Service{DB: db}, Meter: meter.Service{DB: db}}).Routes()
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"username":"limited","password":"initial-password-123"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	api.ServeHTTP(w, req)
+	if w.Code != 429 || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("rate limit after restart: %d", w.Code)
+	}
+	if _, err = db.Exec(ctx, `UPDATE auth_rate_limits SET window_started=now()-interval '16 minutes'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, status = login("limited", "initial-password-123"); status != 200 {
+		t.Fatalf("login after rate window expired: %d", status)
 	}
 }

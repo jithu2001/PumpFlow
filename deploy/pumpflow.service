@@ -8,13 +8,21 @@ Type=simple
 User=pumpflow
 Group=pumpflow
 EnvironmentFile=/etc/pumpflow/pumpflow.env
-ExecStart=/opt/pumpflow/pumpflow serve
+ExecStart=/usr/bin/env PUMPFLOW_ENV=production /opt/pumpflow/pumpflow serve
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+UMask=0077
+TimeoutStopSec=25
 
 [Install]
 WantedBy=multi-user.target

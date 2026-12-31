@@ -63,6 +63,13 @@ func TestStaffCannotSeeMeterReadings(t *testing.T) {
 	if _, migrationErr = db.Exec(ctx, string(extra)); migrationErr != nil {
 		t.Fatal(migrationErr)
 	}
+	rateMigration, rateErr := os.ReadFile(filepath.Join("..", "..", "migrations", "003_persistent_auth_limits.up.sql"))
+	if rateErr != nil {
+		t.Fatal(rateErr)
+	}
+	if _, rateErr = db.Exec(ctx, string(rateMigration)); rateErr != nil {
+		t.Fatal(rateErr)
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte("test-password-123"), bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)
@@ -290,6 +297,15 @@ func TestStaffCannotSeeMeterReadings(t *testing.T) {
 	request := call(incoming, http.MethodPost, "/api/attendance/opening-review", `{"nozzle_id":1,"litres":"125.000"}`, "review-request")
 	if request.Code != 200 {
 		t.Fatalf("request manager review: %d %s", request.Code, request.Body.String())
+	}
+	// A lost response can be retried without sending duplicate notifications.
+	retryReview := call(incoming, http.MethodPost, "/api/attendance/opening-review", `{"nozzle_id":1,"litres":"125.000"}`, "review-request")
+	if retryReview.Code != 200 {
+		t.Fatalf("review retry: %d %s", retryReview.Code, retryReview.Body.String())
+	}
+	changedReview := call(incoming, http.MethodPost, "/api/attendance/opening-review", `{"nozzle_id":1,"litres":"126.000"}`, "review-request")
+	if changedReview.Code != 400 {
+		t.Fatalf("reused review key with different reading: %d", changedReview.Code)
 	}
 	managerNotices := call(admin, http.MethodGet, "/api/notifications", "", "")
 	if managerNotices.Code != 200 || !strings.Contains(managerNotices.Body.String(), "Incoming requests") || !strings.Contains(managerNotices.Body.String(), "125.000") {

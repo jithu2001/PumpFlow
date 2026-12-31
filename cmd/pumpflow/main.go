@@ -24,22 +24,36 @@ import (
 )
 
 func run() error {
-	url := os.Getenv("DATABASE_URL")
-	if url == "" {
-		return errors.New("DATABASE_URL is required")
+	command := "serve"
+	if len(os.Args) > 1 {
+		command = os.Args[1]
+	}
+	if command != "serve" && command != "migrate" && command != "bootstrap-admin" {
+		return fmt.Errorf("unknown command %q", command)
+	}
+	var config serverConfig
+	if command == "serve" {
+		var err error
+		config, err = loadServerConfig(os.Getenv)
+		if err != nil {
+			return err
+		}
+	}
+	databaseConfig, err := loadDatabaseConfig(os.Getenv("DATABASE_URL"), os.Getenv)
+	if err != nil {
+		return err
 	}
 	ctx := context.Background()
-	pool, e := pgxpool.New(ctx, url)
+	pool, e := pgxpool.NewWithConfig(ctx, databaseConfig)
 	if e != nil {
 		return e
 	}
 	defer pool.Close()
-	if e = pool.Ping(ctx); e != nil {
-		return e
-	}
-	command := "serve"
-	if len(os.Args) > 1 {
-		command = os.Args[1]
+	pingCtx, cancelPing := context.WithTimeout(ctx, 15*time.Second)
+	e = pool.Ping(pingCtx)
+	cancelPing()
+	if e != nil {
+		return fmt.Errorf("database connection failed: %w", e)
 	}
 	switch command {
 	case "migrate":
@@ -56,40 +70,19 @@ func run() error {
 	if e = db.Verify(ctx, pool); e != nil {
 		return e
 	}
-	secure := os.Getenv("COOKIE_SECURE") != "false"
-	if !secure {
+	if !config.SecureCookies {
 		slog.Warn("secure cookies disabled; use only for local development")
 	}
-	trustedProxies, e := auth.ParseTrustedProxies(os.Getenv("TRUSTED_PROXY_CIDRS"))
-	if e != nil {
-		return e
-	}
-	authService := &auth.Service{DB: pool, Secure: secure, TrustedProxies: trustedProxies}
+	authService := &auth.Service{DB: pool, Secure: config.SecureCookies, TrustedProxies: config.TrustedProxies}
 	api := (&httpapi.API{DB: pool, Auth: authService, Meter: meter.Service{DB: pool}}).Routes()
 	assets, e := fs.Sub(web.Assets, "dist")
 	if e != nil {
 		return e
 	}
-	files := http.FileServer(http.FS(assets))
 	mux := http.NewServeMux()
 	mux.Handle("/api/", api)
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "same-origin")
-		if r.URL.Path != "/" {
-			if _, e := fs.Stat(assets, strings.TrimPrefix(r.URL.Path, "/")); e != nil {
-				http.NotFound(w, r)
-				return
-			}
-		}
-		files.ServeHTTP(w, r)
-	})
-	addr := os.Getenv("LISTEN_ADDR")
-	if addr == "" {
-		addr = "127.0.0.1:8080"
-	}
-	server := &http.Server{Addr: addr, Handler: securityHeaders(mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
+	mux.Handle("/", assetHandler(assets))
+	server := &http.Server{Addr: config.ListenAddr, Handler: securityHeaders(mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	signalCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go func() {
@@ -103,6 +96,9 @@ func run() error {
 				if _, err := pool.Exec(signalCtx, "DELETE FROM sessions WHERE expires_at<now()"); err != nil {
 					slog.Error("expired session cleanup failed", "error", err)
 				}
+				if _, err := pool.Exec(signalCtx, "DELETE FROM auth_rate_limits WHERE window_started < now()-interval '30 minutes'"); err != nil {
+					slog.Error("expired authentication rate limit cleanup failed", "error", err)
+				}
 			}
 		}
 	}()
@@ -112,18 +108,39 @@ func run() error {
 		defer cancel()
 		server.Shutdown(shutdownCtx)
 	}()
-	slog.Info("server started", "address", addr)
+	slog.Info("server started", "address", config.ListenAddr, "environment", config.Environment)
 	e = server.ListenAndServe()
 	if errors.Is(e, http.ErrServerClosed) {
 		return nil
 	}
 	return e
 }
+
+// assetHandler revalidates the entry point while caching fingerprinted assets.
+func assetHandler(assets fs.FS) http.Handler {
+	files := http.FileServer(http.FS(assets))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			if _, err := fs.Stat(assets, strings.TrimPrefix(r.URL.Path, "/")); err != nil {
+				http.NotFound(w, r)
+				return
+			}
+		}
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			w.Header().Set("Cache-Control", "no-cache")
+		} else if strings.HasPrefix(r.URL.Path, "/assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
+		files.ServeHTTP(w, r)
+	})
+}
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "same-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 		next.ServeHTTP(w, r)
 	})

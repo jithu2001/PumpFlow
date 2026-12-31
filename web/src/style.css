@@ -24,3 +24,19 @@ a.secondary{text-decoration:none}
 
 .sidebar-bottom .profile-button{display:flex;align-items:center;gap:10px;flex:1;min-width:0;margin:0;padding:5px;border-radius:8px;text-align:left}.sidebar-bottom .profile-button:hover,.sidebar-bottom .profile-button.active{background:#284c43}.sidebar-bottom .profile-button:focus-visible{outline:2px solid #91e5b4;outline-offset:2px}.profile-meta{min-width:0}.profile-meta strong,.profile-meta small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.sidebar-bottom .sidebar-logout{flex:none;margin-left:auto}
 @media(max-width:700px){.sidebar-bottom{display:flex;margin-top:8px;padding:8px 3px 0}.sidebar-bottom .profile-button{flex:0 1 auto;max-width:100%}.sidebar-bottom .sidebar-logout{display:none}}
+
+/* Keyboard focus and touch targets remain visible across the application. */
+:where(button,a,input,select,textarea):focus-visible{outline:3px solid #168957;outline-offset:2px}.modal:focus{outline:none}.text-button{min-height:40px;padding:8px 4px}.sidebar nav{scrollbar-width:thin;scrollbar-color:#71948a transparent}
+@media(max-width:700px){.reading{display:block}.sidebar nav{overscroll-behavior-x:contain;padding-bottom:4px}input:not([type=checkbox]),select,textarea{font-size:16px}.reading{min-width:90px}}
+
+/* Higher contrast for secondary information and readable status labels. */
+p{color:#526b62}small{color:#60756d}.breadcrumb,.eyebrow{color:#526f64}.primary{background:#147b4c}.primary:hover{background:#10663f}.text-button{color:#0f7146;min-height:44px}.badge.green{color:#126b3f}.badge.amber{color:#765000}.badge.muted{color:#526b62}.empty{color:#60756d}
+@media(max-width:700px){.sidebar nav button{min-height:44px}}
+@media(min-width:701px){.sidebar nav{min-height:0;overflow-y:auto}.sidebar-bottom{flex:none}}
+.welcome+.grid{margin-top:18px}
+.welcome .eyebrow{color:#416d58}.welcome p{color:#42685a}.eyebrow,.breadcrumb{font-size:11px}.badge{font-size:10px}.check-label{min-height:44px}.modal{overscroll-behavior:contain}
+.stat-head{color:#526b62}.subtle,.reading strong span{color:#60756d}.live{color:#2d6b4c}
+.sidebar-bottom small{color:#c1d8cd}
+.workspace{color:#a4bdb5}
+.list-row .grow strong,.list-row .grow small,.stat>strong{overflow-wrap:anywhere}
+.notification-count{background:#147b4c}

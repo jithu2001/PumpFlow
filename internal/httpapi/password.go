@@ -35,6 +35,7 @@ func (a *API) changePassword(w http.ResponseWriter, r *http.Request, u auth.User
 	case errors.Is(err, auth.ErrCurrentPassword):
 		failure(w, 400, err.Error())
 	case errors.Is(err, auth.ErrPasswordRateLimit):
+		w.Header().Set("Retry-After", "900")
 		failure(w, 429, err.Error())
 	case errors.Is(err, auth.ErrPasswordSession):
 		failure(w, 401, err.Error())

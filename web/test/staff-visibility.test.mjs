@@ -20,10 +20,11 @@ let ChangePasswordForm
 let SimpleForm
 let EditStaff
 let ProfileButton
+let MeterEventForm
 
 before(async () => {
   server = await createServer({ server: { middlewareMode: true }, appType: 'custom', logLevel: 'error' })
-  ;({ NozzleRow, ReadingForm, OverviewStatsCards, navigationForRole, WorkHoursFilters, WorkHoursPage, NozzleCorrection, ApiError, NotificationBar, PasswordField, ChangePasswordForm, SimpleForm, EditStaff, ProfileButton } = await server.ssrLoadModule('/src/main.tsx'))
+  ;({ NozzleRow, ReadingForm, OverviewStatsCards, navigationForRole, WorkHoursFilters, WorkHoursPage, NozzleCorrection, ApiError, NotificationBar, PasswordField, ChangePasswordForm, SimpleForm, EditStaff, ProfileButton, MeterEventForm } = await server.ssrLoadModule('/src/main.tsx'))
 })
 
 after(async () => { if (server) await server.close() })
@@ -259,7 +260,7 @@ test('admin notification bar shows unread items, supports reading, and opens noz
  const marked=[];let reviews=0,view
  const notices=[{id:1,message:'Incoming requests an opening reading review for nozzle N1.',created_at:'2026-12-30T09:00:00Z',read_at:null},{id:2,message:'Earlier update',created_at:'2026-12-29T09:00:00Z',read_at:'2026-12-30T09:00:00Z'}]
  await act(async()=>{view=TestRenderer.create(React.createElement(NotificationBar,{notices,unreadCount:1,onMark:async id=>marked.push(id),onReview:()=>{reviews++}}))})
- const toggle=view.root.findByProps({'aria-label':'Notifications, 1 unread'})
+ const toggle=view.root.findByProps({'aria-label':'Notifications 1 unread'})
  assert.equal(toggle.props['aria-expanded'],false)
  await act(async()=>{toggle.props.onClick()})
  assert.equal(view.root.findByProps({'aria-label':'Notifications'}).props.id,'admin-notification-panel')
@@ -268,16 +269,16 @@ test('admin notification bar shows unread items, supports reading, and opens noz
  await act(async()=>{findButton(view.root,'Mark all read').props.onClick();await Promise.resolve()})
  assert.deepEqual(marked,[1,undefined])
  await act(async()=>{findButton(view.root,'Review nozzle readings').props.onClick()})
- assert.equal(reviews,1);assert.equal(view.root.findByProps({'aria-label':'Notifications, 1 unread'}).props['aria-expanded'],false)
+ assert.equal(reviews,1);assert.equal(view.root.findByProps({'aria-label':'Notifications 1 unread'}).props['aria-expanded'],false)
  view.unmount()
 })
 test('admin notification bar shows empty state and caps large badge counts', async () => {
  let view;await act(async()=>{view=TestRenderer.create(React.createElement(NotificationBar,{notices:[],unreadCount:123,onMark:async()=>{},onReview:()=>{}}))})
  assert.match(JSON.stringify(view.toJSON()),/99\+/)
- await act(async()=>{view.root.findByProps({'aria-label':'Notifications, 123 unread'}).props.onClick()})
+ await act(async()=>{view.root.findByProps({'aria-label':'Notifications 99+, 123 unread'}).props.onClick()})
  assert.match(JSON.stringify(view.toJSON()),/No notifications yet/)
  await act(async()=>{view.root.findByProps({'aria-label':'Close notifications'}).props.onClick()})
- assert.equal(view.root.findByProps({'aria-label':'Notifications, 123 unread'}).props['aria-expanded'],false)
+ assert.equal(view.root.findByProps({'aria-label':'Notifications 99+, 123 unread'}).props['aria-expanded'],false)
  view.unmount()
 })
 
@@ -287,7 +288,7 @@ test('both roles use the bottom profile button for their account', () => {
   let clicks=0
   const view=TestRenderer.create(React.createElement(ProfileButton,{name:'Alex',admin,active:true,onClick:()=>{clicks++}}))
   const button=view.root.findByType('button')
-  assert.equal(button.props['aria-label'],'Open account for Alex');assert.equal(button.props['aria-current'],'page')
+  assert.equal(button.props['aria-label'],`Alex ${admin?'Administrator':'Staff member'} — open account`);assert.equal(button.props['aria-current'],'page')
   assert.match(JSON.stringify(view.toJSON()),admin?/Administrator/:/Staff member/)
   button.props.onClick();assert.equal(clicks,1);view.unmount()
  }
@@ -340,4 +341,47 @@ test('password updates prevent duplicate concurrent submissions and allow retry 
   assert.equal(calls,2)
   await act(async()=>{rejectRequest(new Error('Try again'));await Promise.resolve()})
  } finally {if(view)view.unmount();globalThis.FormData=previous}
+})
+
+test('check-in retries reuse a key and changed readings use a new key', async () => {
+ const calls=[];let view
+ await act(async()=>{view=TestRenderer.create(React.createElement(ReadingForm,{mode:'checkin',nozzles:[nozzle],current:null,showReadings:false,busy:false,submit:async (...args)=>{calls.push(args);throw new Error('Connection interrupted')}}))})
+ const root=view.root
+ await act(async()=>{root.findByType('input').props.onChange({target:{checked:true}})})
+ await act(async()=>{readingInputs(root)[0].props.onChange({target:{value:'123.456'}})})
+ const formEvent={preventDefault(){}}
+ await act(async()=>{await root.findByType('form').props.onSubmit(formEvent)})
+ await act(async()=>{await root.findByType('form').props.onSubmit(formEvent)})
+ assert.ok(calls[0][1]);assert.equal(calls[0][1],calls[1][1])
+ await act(async()=>{readingInputs(root)[0].props.onChange({target:{value:'123.457'}})})
+ await act(async()=>{await root.findByType('form').props.onSubmit(formEvent)})
+ assert.notEqual(calls[1][1],calls[2][1]);view.unmount()
+})
+
+test('meter event retries reuse their key until the event details change', async () => {
+ const previous=globalThis.FormData,calls=[];let values={type:'reset',litres:'0',reason:'Meter replaced'},view
+ globalThis.FormData=class {get(k){return values[k]}}
+ try{
+  await act(async()=>{view=TestRenderer.create(React.createElement(MeterEventForm,{nozzles:[nozzle],nozzleId:1,busy:false,submit:async (...args)=>{calls.push(args);throw new Error('Connection interrupted')}}))})
+  const event={preventDefault(){},currentTarget:{}}
+  await act(async()=>{await view.root.findByType('form').props.onSubmit(event)})
+  await act(async()=>{await view.root.findByType('form').props.onSubmit(event)})
+  assert.ok(calls[0][1]);assert.equal(calls[0][1],calls[1][1])
+  values={...values,reason:'Corrected reason'}
+  await act(async()=>{await view.root.findByType('form').props.onSubmit(event)})
+  assert.notEqual(calls[1][1],calls[2][1])
+ }finally{if(view)view.unmount();globalThis.FormData=previous}
+})
+test('manager review requests reuse their key after a connection failure', async () => {
+ const keys=[];let view
+ const submit=async()=>{throw new ApiError({error:'Opening reading does not match',code:'opening_mismatch',nozzle_id:1})}
+ const sendReview=async (_value,key)=>{keys.push(key);if(keys.length===1)throw new Error('Connection interrupted')}
+ await act(async()=>{view=TestRenderer.create(React.createElement(ReadingForm,{mode:'checkin',nozzles:[nozzle],current:null,showReadings:false,busy:false,submit,sendReview}))})
+ const root=view.root
+ await act(async()=>{root.findByType('input').props.onChange({target:{checked:true}})})
+ await act(async()=>{readingInputs(root)[0].props.onChange({target:{value:'125'}})})
+ await act(async()=>{await root.findByType('form').props.onSubmit({preventDefault(){}})})
+ await act(async()=>{findButton(root,'Contact manager').props.onClick();await Promise.resolve()})
+ await act(async()=>{findButton(root,'Contact manager').props.onClick();await Promise.resolve()})
+ assert.equal(keys.length,2);assert.ok(keys[0]);assert.equal(keys[0],keys[1]);view.unmount()
 })
