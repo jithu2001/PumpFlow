@@ -51,22 +51,22 @@ func (e *OpeningMismatchError) Error() string {
 // ParseLitres converts an unsigned decimal to integer millilitres without floating point.
 func ParseLitres(s string) (int64, error) {
 	if s == "" || strings.TrimSpace(s) != s {
-		return 0, errors.New("reading must be a non-negative decimal with at most three decimal places")
+		return 0, invalid("reading must be a non-negative decimal with at most three decimal places")
 	}
 	p := strings.Split(s, ".")
 	if len(p) > 2 || p[0] == "" || (len(p) == 2 && (len(p[1]) == 0 || len(p[1]) > 3)) {
-		return 0, errors.New("reading must have at most three decimal places")
+		return 0, invalid("reading must have at most three decimal places")
 	}
 	for _, part := range p {
 		for _, c := range part {
 			if c < '0' || c > '9' {
-				return 0, errors.New("reading must be non-negative")
+				return 0, invalid("reading must be non-negative")
 			}
 		}
 	}
 	whole, e := strconv.ParseInt(p[0], 10, 64)
 	if e != nil || whole > (int64(^uint64(0)>>1)-999)/1000 {
-		return 0, errors.New("reading is too large")
+		return 0, invalid("reading is too large")
 	}
 	fraction := int64(0)
 	if len(p) == 2 {
@@ -76,21 +76,21 @@ func ParseLitres(s string) (int64, error) {
 }
 func normalized(rs []Reading) ([]Reading, map[int64]int64, error) {
 	if len(rs) == 0 {
-		return nil, nil, errors.New("at least one nozzle reading is required")
+		return nil, nil, invalid("at least one nozzle reading is required")
 	}
 	cp := append([]Reading(nil), rs...)
 	sort.Slice(cp, func(i, j int) bool { return cp[i].NozzleID < cp[j].NozzleID })
 	vals := map[int64]int64{}
 	for _, r := range cp {
 		if r.NozzleID <= 0 {
-			return nil, nil, errors.New("invalid nozzle")
+			return nil, nil, invalid("invalid nozzle")
 		}
 		if _, ok := vals[r.NozzleID]; ok {
-			return nil, nil, fmt.Errorf("nozzle %d appears more than once", r.NozzleID)
+			return nil, nil, invalidf("nozzle %d appears more than once", r.NozzleID)
 		}
 		v, e := ParseLitres(r.Litres)
 		if e != nil {
-			return nil, nil, fmt.Errorf("nozzle %d: %w", r.NozzleID, e)
+			return nil, nil, invalidf("nozzle %d: %w", r.NozzleID, e)
 		}
 		vals[r.NozzleID] = v
 	}
@@ -98,7 +98,7 @@ func normalized(rs []Reading) ([]Reading, map[int64]int64, error) {
 }
 func begin(ctx context.Context, db *pgxpool.Pool, user int64, key, op string, payload any) (pgx.Tx, []byte, []byte, error) {
 	if len(key) < 8 || len(key) > 128 {
-		return nil, nil, nil, errors.New("an idempotency key of 8 to 128 characters is required")
+		return nil, nil, nil, invalid("an idempotency key of 8 to 128 characters is required")
 	}
 	data, _ := json.Marshal(payload)
 	h := sha256.Sum256(data)
@@ -108,9 +108,13 @@ func begin(ctx context.Context, db *pgxpool.Pool, user int64, key, op string, pa
 	}
 	var enabled bool
 	e = tx.QueryRow(ctx, "SELECT enabled FROM users WHERE id=$1 FOR NO KEY UPDATE", user).Scan(&enabled)
-	if e != nil || !enabled {
+	if errors.Is(e, pgx.ErrNoRows) || (e == nil && !enabled) {
 		tx.Rollback(ctx)
-		return nil, nil, nil, errors.New("account unavailable")
+		return nil, nil, nil, invalid("account unavailable")
+	}
+	if e != nil {
+		tx.Rollback(ctx)
+		return nil, nil, nil, e
 	}
 	var oldhash []byte
 	var oldop string
@@ -119,7 +123,7 @@ func begin(ctx context.Context, db *pgxpool.Pool, user int64, key, op string, pa
 	if e == nil {
 		tx.Rollback(ctx)
 		if oldop != op || string(oldhash) != string(h[:]) {
-			return nil, nil, nil, errors.New("idempotency key already used for a different request")
+			return nil, nil, nil, invalid("idempotency key already used for a different request")
 		}
 		return nil, response, nil, nil
 	}
@@ -164,7 +168,7 @@ func (s Service) CheckIn(ctx context.Context, user int64, key string, in CheckIn
 		return Result{}, e
 	}
 	if active {
-		return Result{}, errors.New("you already have an active attendance session")
+		return Result{}, invalid("you already have an active attendance session")
 	}
 
 	type nrow struct{ id, product int64 }
@@ -176,13 +180,13 @@ func (s Service) CheckIn(ctx context.Context, user int64, key string, in CheckIn
 		var enabled, productEnabled bool
 		e = tx.QueryRow(ctx, "SELECT n.id,n.identifier,n.product_id,n.current_ml,n.enabled,p.enabled FROM nozzles n JOIN products p ON p.id=n.product_id WHERE n.id=$1 FOR UPDATE OF n", r.NozzleID).Scan(&n.id, &identifier, &n.product, &current, &enabled, &productEnabled)
 		if errors.Is(e, pgx.ErrNoRows) {
-			return Result{}, fmt.Errorf("nozzle %d not found", r.NozzleID)
+			return Result{}, invalidf("nozzle %d not found", r.NozzleID)
 		}
 		if e != nil {
 			return Result{}, e
 		}
 		if !enabled || !productEnabled {
-			return Result{}, fmt.Errorf("nozzle %s is disabled", identifier)
+			return Result{}, invalidf("nozzle %s is disabled", identifier)
 		}
 		var occupied bool
 		e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM nozzle_sessions WHERE nozzle_id=$1 AND closed_at IS NULL)", n.id).Scan(&occupied)
@@ -190,7 +194,7 @@ func (s Service) CheckIn(ctx context.Context, user int64, key string, in CheckIn
 			return Result{}, e
 		}
 		if occupied {
-			return Result{}, fmt.Errorf("nozzle %s is occupied", identifier)
+			return Result{}, invalidf("nozzle %s is occupied", identifier)
 		}
 		if vals[n.id] != current {
 			return Result{}, &OpeningMismatchError{NozzleID: n.id, Identifier: identifier}

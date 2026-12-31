@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/crypto/bcrypt"
 	"pumpflow/internal/auth"
@@ -35,13 +34,13 @@ func failure(w http.ResponseWriter, status int, msg string) {
 	respond(w, status, map[string]string{"error": msg})
 }
 func operationFailure(w http.ResponseWriter, e error) {
-	var pgError *pgconn.PgError
-	if errors.As(e, &pgError) || errors.Is(e, context.DeadlineExceeded) || errors.Is(e, context.Canceled) {
-		slog.Error("operation failed", "error", e)
-		failure(w, 500, "database request failed")
+	var validation *meter.ValidationError
+	if errors.As(e, &validation) {
+		failure(w, 400, validation.Error())
 		return
 	}
-	failure(w, 400, e.Error())
+	slog.Error("operation failed", "error", e)
+	failure(w, 500, "operation could not be completed; please try again")
 }
 
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {

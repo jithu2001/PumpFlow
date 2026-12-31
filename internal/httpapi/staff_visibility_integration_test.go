@@ -132,6 +132,33 @@ func TestStaffCannotSeeMeterReadings(t *testing.T) {
 	incoming := login("incoming")
 	secondAdmin := login("admin2")
 
+	// Every privileged operation must reject both anonymous users and staff,
+	// regardless of whether the submitted body or target ID is valid.
+	adminOnly := []struct{ method, path string }{
+		{"PUT", "/api/shifts/1"}, {"POST", "/api/shifts"},
+		{"POST", "/api/assignments/1/cancel"}, {"POST", "/api/assignments"},
+		{"GET", "/api/nozzles/1/history"}, {"GET", "/api/products"},
+		{"PUT", "/api/products/1"}, {"PUT", "/api/nozzles/1"}, {"PUT", "/api/staff/1"},
+		{"POST", "/api/products"}, {"POST", "/api/nozzles"}, {"GET", "/api/staff"}, {"POST", "/api/staff"},
+		{"GET", "/api/attendance/review"}, {"POST", "/api/attendance/1/review"},
+		{"GET", "/api/work-hours"}, {"GET", "/api/work-hours.csv"}, {"GET", "/api/performance"},
+		{"GET", "/api/reports/performance.csv"}, {"GET", "/api/reports/attendance.csv"},
+		{"GET", "/api/reports/corrections.csv"}, {"GET", "/api/reports/readings.csv"}, {"GET", "/api/reports/sales.csv"},
+		{"GET", "/api/overview"}, {"GET", "/api/analytics"}, {"GET", "/api/settings"}, {"PUT", "/api/settings"},
+		{"GET", "/api/audit"}, {"GET", "/api/corrections"}, {"GET", "/api/meter-events"},
+		{"POST", "/api/meter-events"}, {"POST", "/api/corrections/preview"}, {"POST", "/api/corrections/confirm"},
+		{"GET", "/api/history.csv"}, {"GET", "/api/history"}, {"GET", "/api/notifications/summary"},
+		{"POST", "/api/notifications/1/read"}, {"POST", "/api/notifications/read-all"},
+	}
+	for _, route := range adminOnly {
+		if rec := call(testSession{}, route.method, route.path, `{}`, ""); rec.Code != http.StatusUnauthorized {
+			t.Errorf("anonymous %s %s: got %d, want 401", route.method, route.path, rec.Code)
+		}
+		if rec := call(staff, route.method, route.path, `{}`, ""); rec.Code != http.StatusForbidden {
+			t.Errorf("staff %s %s: got %d, want 403", route.method, route.path, rec.Code)
+		}
+	}
+
 	staffNozzles := call(staff, http.MethodGet, "/api/nozzles", "", "")
 	if staffNozzles.Code != http.StatusOK {
 		t.Fatalf("staff nozzles: %d %s", staffNozzles.Code, staffNozzles.Body.String())

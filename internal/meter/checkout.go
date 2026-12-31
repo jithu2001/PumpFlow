@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"math"
 	"math/big"
 	"sort"
@@ -34,22 +33,22 @@ type CheckoutResult struct {
 // parsePrice represents currency per litre in paise without floating point.
 func parsePrice(s string) (int64, error) {
 	if s == "" || strings.TrimSpace(s) != s {
-		return 0, errors.New("price must be a non-negative amount with up to two decimal places")
+		return 0, invalid("price must be a non-negative amount with up to two decimal places")
 	}
 	p := strings.Split(s, ".")
 	if len(p) > 2 || p[0] == "" || (len(p) == 2 && (len(p[1]) == 0 || len(p[1]) > 2)) {
-		return 0, errors.New("price must have up to two decimal places")
+		return 0, invalid("price must have up to two decimal places")
 	}
 	for _, part := range p {
 		for _, c := range part {
 			if c < '0' || c > '9' {
-				return 0, errors.New("price must be non-negative")
+				return 0, invalid("price must be non-negative")
 			}
 		}
 	}
 	n, e := strconv.ParseInt(p[0], 10, 64)
 	if e != nil || n > (math.MaxInt64-99)/100 {
-		return 0, errors.New("price is too large")
+		return 0, invalid("price is too large")
 	}
 	var fraction int64
 	if len(p) == 2 {
@@ -62,7 +61,7 @@ func amountPaise(ml, price int64) (int64, error) {
 	amount.Add(amount, big.NewInt(500))
 	amount.Div(amount, big.NewInt(1000))
 	if !amount.IsInt64() {
-		return 0, errors.New("calculated amount is too large")
+		return 0, invalid("calculated amount is too large")
 	}
 	return amount.Int64(), nil
 }
@@ -82,11 +81,11 @@ func (s Service) checkout(ctx context.Context, user int64, key string, in CheckO
 	tests := map[int64]int64{}
 	for _, r := range in.Tests {
 		if _, exists := tests[r.NozzleID]; exists || r.NozzleID <= 0 {
-			return CheckoutResult{}, errors.New("invalid or duplicate test nozzle")
+			return CheckoutResult{}, invalid("invalid or duplicate test nozzle")
 		}
 		v, e := ParseLitres(r.Litres)
 		if e != nil {
-			return CheckoutResult{}, fmt.Errorf("invalid test litres for nozzle %d: %w", r.NozzleID, e)
+			return CheckoutResult{}, invalidf("invalid test litres for nozzle %d: %w", r.NozzleID, e)
 		}
 		tests[r.NozzleID] = v
 	}
@@ -94,11 +93,11 @@ func (s Service) checkout(ctx context.Context, user int64, key string, in CheckO
 	prices := map[int64]int64{}
 	for _, p := range in.Prices {
 		if _, exists := prices[p.ProductID]; exists || p.ProductID <= 0 {
-			return CheckoutResult{}, errors.New("invalid or duplicate product price")
+			return CheckoutResult{}, invalid("invalid or duplicate product price")
 		}
 		v, e := parsePrice(p.Price)
 		if e != nil {
-			return CheckoutResult{}, fmt.Errorf("invalid product price: %w", e)
+			return CheckoutResult{}, invalidf("invalid product price: %w", e)
 		}
 		prices[p.ProductID] = v
 	}
@@ -112,9 +111,13 @@ func (s Service) checkout(ctx context.Context, user int64, key string, in CheckO
 		}
 		var enabled bool
 		err = tx.QueryRow(ctx, "SELECT enabled FROM users WHERE id=$1 FOR NO KEY UPDATE", user).Scan(&enabled)
-		if err != nil || !enabled {
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && !enabled) {
 			tx.Rollback(ctx)
-			return CheckoutResult{}, errors.New("account unavailable")
+			return CheckoutResult{}, invalid("account unavailable")
+		}
+		if err != nil {
+			tx.Rollback(ctx)
+			return CheckoutResult{}, err
 		}
 	} else {
 		var old []byte
@@ -134,7 +137,7 @@ func (s Service) checkout(ctx context.Context, user int64, key string, in CheckO
 	var out CheckoutResult
 	err = tx.QueryRow(ctx, "SELECT id FROM attendance_sessions WHERE user_id=$1 AND check_out_at IS NULL FOR UPDATE", user).Scan(&out.AttendanceID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return out, errors.New("no active attendance session")
+		return out, invalid("no active attendance session")
 	}
 	if err != nil {
 		return out, err
@@ -181,21 +184,21 @@ func (s Service) checkout(ctx context.Context, user int64, key string, in CheckO
 		return out, err
 	}
 	if len(items) != len(rs) {
-		return out, errors.New("a closing reading is required for every assigned nozzle")
+		return out, invalid("a closing reading is required for every assigned nozzle")
 	}
 	groups := map[int64]*CheckoutProduct{}
 	seen := map[int64]bool{}
 	for _, x := range items {
 		v, ok := vals[x.ID]
 		if !ok {
-			return out, fmt.Errorf("closing reading missing for nozzle %s", x.Name)
+			return out, invalidf("closing reading missing for nozzle %s", x.Name)
 		}
 		if v < x.Opening {
-			return out, fmt.Errorf("nozzle %s: closing reading cannot be less than opening reading", x.Name)
+			return out, invalidf("nozzle %s: closing reading cannot be less than opening reading", x.Name)
 		}
 		test := tests[x.ID]
 		if test > v-x.Opening {
-			return out, fmt.Errorf("nozzle %s: test litres cannot exceed dispensed litres", x.Name)
+			return out, invalidf("nozzle %s: test litres cannot exceed dispensed litres", x.Name)
 		}
 		seen[x.ID] = true
 		g := groups[x.ProductID]
@@ -205,19 +208,19 @@ func (s Service) checkout(ctx context.Context, user int64, key string, in CheckO
 		}
 		sales := v - x.Opening - test
 		if sales > math.MaxInt64-g.SalesML || test > math.MaxInt64-g.TestML {
-			return out, errors.New("total litres are too large")
+			return out, invalid("total litres are too large")
 		}
 		g.SalesML += sales
 		g.TestML += test
 	}
 	for id := range tests {
 		if !seen[id] {
-			return out, errors.New("test litres supplied for an unassigned nozzle")
+			return out, invalid("test litres supplied for an unassigned nozzle")
 		}
 	}
 	for id := range prices {
 		if groups[id] == nil {
-			return out, errors.New("price supplied for an unassigned product")
+			return out, invalid("price supplied for an unassigned product")
 		}
 	}
 	out.Products = make([]CheckoutProduct, 0, len(groups))
@@ -247,7 +250,7 @@ func (s Service) checkout(ctx context.Context, user int64, key string, in CheckO
 		return out, nil
 	}
 	if in.PreviewToken != "" && in.PreviewToken != out.PreviewToken {
-		return CheckoutResult{}, errors.New("checkout details changed; review them again")
+		return CheckoutResult{}, invalid("checkout details changed; review them again")
 	}
 	var checkedOutAt time.Time
 	if err = tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&checkedOutAt); err != nil {

@@ -47,12 +47,12 @@ func correctionImpact(ctx context.Context, tx pgx.Tx, c Correction) (Impact, int
 		return out, 0, e
 	}
 	if c.SessionID <= 0 {
-		return out, 0, errors.New("invalid session")
+		return out, 0, invalid("invalid session")
 	}
 	var nozzle int64
 	e = tx.QueryRow(ctx, "SELECT nozzle_id FROM nozzle_sessions WHERE id=$1", c.SessionID).Scan(&nozzle)
 	if errors.Is(e, pgx.ErrNoRows) {
-		return out, 0, errors.New("session not found")
+		return out, 0, invalid("session not found")
 	}
 	if e != nil {
 		return out, 0, e
@@ -66,13 +66,13 @@ func correctionImpact(ctx context.Context, tx pgx.Tx, c Correction) (Impact, int
 	var closed bool
 	e = tx.QueryRow(ctx, "SELECT id,nozzle_id,submitted_opening_ml,submitted_closing_ml,effective_opening_ml,effective_closing_ml,closed_at IS NOT NULL,test_ml FROM nozzle_sessions WHERE id=$1 AND closed_at IS NOT NULL FOR UPDATE", c.SessionID).Scan(&out.SessionID, &out.NozzleID, &out.OriginalOpeningML, &out.OriginalClosingML, &effectiveOpening, &out.PreviousClosingML, &closed, &testML)
 	if errors.Is(e, pgx.ErrNoRows) {
-		return out, 0, errors.New("only completed sessions can be corrected")
+		return out, 0, invalid("only completed sessions can be corrected")
 	}
 	if e != nil {
 		return out, 0, e
 	}
 	if v < effectiveOpening || v-effectiveOpening < testML {
-		return out, 0, errors.New("corrected reading would produce negative sales")
+		return out, 0, invalid("corrected reading would produce negative sales")
 	}
 	out.CorrectedClosingML = v
 	out.PreviousSalesML = out.PreviousClosingML - effectiveOpening - testML
@@ -88,7 +88,7 @@ func correctionImpact(ctx context.Context, tx pgx.Tx, c Correction) (Impact, int
 	}
 	if e == nil {
 		if eventPrevious != out.PreviousClosingML {
-			return out, 0, errors.New("meter event history is inconsistent")
+			return out, 0, invalid("meter event history is inconsistent")
 		}
 		out.NextEventID = &eventID
 		out.NextEventType = eventType
@@ -107,16 +107,16 @@ func correctionImpact(ctx context.Context, tx pgx.Tx, c Correction) (Impact, int
 	}
 	if e == nil {
 		if nextOpening != out.PreviousClosingML {
-			return out, 0, errors.New("meter history is inconsistent")
+			return out, 0, invalid("meter history is inconsistent")
 		}
 		if nextClosing != nil && (v > *nextClosing || *nextClosing-v < nextTest) {
-			return out, 0, errors.New("corrected reading would make the next session negative")
+			return out, 0, invalid("corrected reading would make the next session negative")
 		}
 		out.NextSessionID = &nextID
 		out.NextIsActive = nextClosing == nil
 		if out.NextIsActive {
 			if current != out.PreviousClosingML {
-				return out, 0, errors.New("current meter reading does not match session history")
+				return out, 0, invalid("current meter reading does not match session history")
 			}
 			out.ExpectedOpeningML = v
 		}
@@ -128,7 +128,7 @@ func correctionImpact(ctx context.Context, tx pgx.Tx, c Correction) (Impact, int
 		}
 	} else {
 		if current != out.PreviousClosingML {
-			return out, 0, errors.New("current meter reading does not match session history")
+			return out, 0, invalid("current meter reading does not match session history")
 		}
 		out.ExpectedOpeningML = v
 	}
@@ -148,7 +148,7 @@ func (s Service) PreviewCorrection(ctx context.Context, c Correction) (Impact, e
 }
 func (s Service) Correct(ctx context.Context, admin int64, key string, c Correction) (Impact, error) {
 	if strings.TrimSpace(c.Reason) == "" || len(c.Reason) > 2000 {
-		return Impact{}, errors.New("a correction reason is required")
+		return Impact{}, invalid("a correction reason is required")
 	}
 	tx, old, hash, e := begin(ctx, s.DB, admin, key, "correction", c)
 	if e != nil {
@@ -164,17 +164,17 @@ func (s Service) Correct(ctx context.Context, admin int64, key string, c Correct
 	defer tx.Rollback(ctx)
 	var isAdmin bool
 	if e = tx.QueryRow(ctx, "SELECT role = 'admin' FROM users WHERE id=$1", admin).Scan(&isAdmin); e != nil || !isAdmin {
-		return Impact{}, errors.New("administrator access required")
+		return Impact{}, invalid("administrator access required")
 	}
 	out, nextUser, e := correctionImpact(ctx, tx, c)
 	if e != nil {
 		return Impact{}, e
 	}
 	if c.PreviewToken == "" || c.PreviewToken != out.PreviewToken {
-		return Impact{}, errors.New("correction impact has changed; preview it again")
+		return Impact{}, invalid("correction impact has changed; preview it again")
 	}
 	if (out.NextSessionID != nil || out.NextEventID != nil) && !c.ConfirmNext {
-		return Impact{}, errors.New("explicit confirmation is required to adjust the following boundary")
+		return Impact{}, invalid("explicit confirmation is required to adjust the following boundary")
 	}
 	_, e = tx.Exec(ctx, "UPDATE nozzle_sessions SET effective_closing_ml=$1 WHERE id=$2", out.CorrectedClosingML, out.SessionID)
 	if e != nil {

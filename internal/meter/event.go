@@ -17,7 +17,7 @@ type MeterEvent struct {
 // RecordEvent starts a new meter epoch and is never interpreted as sales.
 func (s Service) RecordEvent(ctx context.Context, admin int64, key string, v MeterEvent) (Result, error) {
 	if v.NozzleID <= 0 || (v.Type != "reset" && v.Type != "replacement") || strings.TrimSpace(v.Reason) == "" || len(v.Reason) > 2000 {
-		return Result{}, errors.New("nozzle, event type and reason are required")
+		return Result{}, invalid("nozzle, event type and reason are required")
 	}
 	reading, e := ParseLitres(v.Litres)
 	if e != nil {
@@ -38,12 +38,12 @@ func (s Service) RecordEvent(ctx context.Context, admin int64, key string, v Met
 	var adminRole bool
 	e = tx.QueryRow(ctx, "SELECT role='admin' FROM users WHERE id=$1", admin).Scan(&adminRole)
 	if e != nil || !adminRole {
-		return Result{}, errors.New("administrator access required")
+		return Result{}, invalid("administrator access required")
 	}
 	var previous int64
 	e = tx.QueryRow(ctx, "SELECT current_ml FROM nozzles WHERE id=$1 FOR UPDATE", v.NozzleID).Scan(&previous)
 	if e != nil {
-		return Result{}, errors.New("nozzle not found")
+		return Result{}, invalid("nozzle not found")
 	}
 	var active bool
 	e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM nozzle_sessions WHERE nozzle_id=$1 AND closed_at IS NULL)", v.NozzleID).Scan(&active)
@@ -51,7 +51,7 @@ func (s Service) RecordEvent(ctx context.Context, admin int64, key string, v Met
 		return Result{}, e
 	}
 	if active {
-		return Result{}, errors.New("cannot reset or replace a meter while the nozzle is in use")
+		return Result{}, invalid("cannot reset or replace a meter while the nozzle is in use")
 	}
 	var res Result
 	e = tx.QueryRow(ctx, "INSERT INTO meter_events(admin_id,nozzle_id,event_type,previous_ml,effective_previous_ml,new_ml,reason,previous_session_id) VALUES($1,$2,$3,$4,$4,$5,$6,(SELECT max(id) FROM nozzle_sessions WHERE nozzle_id=$2)) RETURNING id", admin, v.NozzleID, v.Type, previous, reading, v.Reason).Scan(&res.AttendanceID)
